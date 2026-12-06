@@ -11,11 +11,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from email.utils import parsedate_to_datetime
 from typing import Callable
 
 from .config import Service
+from .interrupt import STOP_CONTROLLER
 from .storage import Store
 from .util import digest, dumps, utc_now
 
@@ -36,6 +37,18 @@ class BudgetError(RuntimeError):
 
 
 ExperimentBudget = BudgetError
+
+
+class RunInterrupted(BudgetError):
+    """收到用户中断信号后的优雅停机异常，不可被吞并或记为任务失败。"""
+
+    def __init__(
+        self,
+        message: str = "收到中断信号，已停止派发新任务并保留断点",
+        abandoned_inflight: int = 0,
+    ):
+        super().__init__(message, category="interrupted", stop_reason="interrupted")
+        self.abandoned_inflight = int(abandoned_inflight)
 
 
 class RequestBudget:
@@ -231,6 +244,8 @@ class Models:
         """对冲准入判断：仅 discovery 生成请求、未停机、不在冷却、占比未超限且预算仍有剩余。"""
         if not (self.hedge_enabled and service_name == "discovery"):
             return False
+        if STOP_CONTROLLER.stop_requested():
+            return False
         with self.lock:
             if service_name in self.halted:
                 return False
@@ -252,6 +267,17 @@ class Models:
             self._hedged_count += 1
             return True
 
+    @staticmethod
+    def _sleep_or_interrupt(delay: float) -> None:
+        end = time.monotonic() + delay
+        while True:
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted()
+            rem = end - time.monotonic()
+            if rem <= 0.0:
+                return
+            time.sleep(min(0.25, rem))
+
     def _request(self, service_name: str, path: str, payload: dict, stage: str, validate: Callable) -> tuple[dict, str]:
         service = self.services[service_name]
         request_id = digest(["http-v1", service.public(), path, payload])
@@ -263,6 +289,8 @@ class Models:
         error = "模型请求失败"
         drop_temperature = False
         for attempt in range(1, self.attempts + 1):
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted()
             if self.budget is not None and self.budget.stop_reason == "network_outage":
                 raise BudgetError("连续网络失败，停止新请求并保留断点", category="network", stop_reason="network_outage")
             error_status, error_code = None, None
@@ -271,7 +299,9 @@ class Models:
                     raise ModelError(*self.halted[service_name])
                 delay = self.cooldown[service_name] - time.monotonic()
             if delay > 0:
-                time.sleep(delay)
+                self._sleep_or_interrupt(delay)
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted()
             retryable, retry_after = True, 0.0
             begin = time.monotonic()
             send_payload = (
@@ -290,6 +320,8 @@ class Models:
                 req_begin = time.monotonic()
                 r = None
                 try:
+                    if STOP_CONTROLLER.stop_requested():
+                        raise RunInterrupted()
                     request = urllib.request.Request(service.url + path, data=dumps(send_payload).encode("utf-8"),
                         headers={"Authorization": "Bearer " + service.key, "Content-Type": "application/json"}, method="POST")
                     with self.opener(request, timeout=self.timeout) as response:
@@ -378,6 +410,8 @@ class Models:
             pending_calls: list[tuple[str, float, dict]] = []
             budget_exc: BudgetError | None = None
             with self.gates[service_name]:
+                if STOP_CONTROLLER.stop_requested():
+                    raise RunInterrupted()
                 with self.lock:
                     if service_name in self.halted:
                         raise ModelError(*self.halted[service_name])
@@ -482,6 +516,8 @@ class Models:
                 self.store.execute("INSERT OR REPLACE INTO request_cache VALUES(?,?,?,?,?,?)",
                     (request_id, service_name, service.model, dumps(payload), dumps(raw), utc_now()))
                 return raw, request_id
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted()
             if self.budget is not None and self.budget.stop_reason == "network_outage":
                 raise BudgetError("连续网络失败，停止新请求并保留断点", category="network", stop_reason="network_outage")
             if not retryable or attempt == self.attempts:
@@ -531,21 +567,83 @@ class Models:
 
 
 def bounded_map(items: list, worker: Callable, workers: int):
-    """始终至多 workers 个任务在途，某任务完成后立即补位。"""
+    """始终至多 workers 个任务在途，某任务完成后立即补位；支持优雅中断收尾。"""
+    if STOP_CONTROLLER.stop_requested():
+        abandoned = STOP_CONTROLLER.abandoned_inflight()
+        raise RunInterrupted(
+            f"收到中断信号，已停止派发新任务并保留断点（放弃在途请求 {abandoned} 个）",
+            abandoned_inflight=abandoned,
+        )
     iterator = iter(items)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = {}
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending: dict = {}
+    interrupted_exc: RunInterrupted | None = None
+    pool_closed = False
+    try:
         for _ in range(workers):
+            if STOP_CONTROLLER.stop_requested():
+                break
             item = next(iterator, None)
-            if item is not None:
-                pending[pool.submit(worker, item)] = item
+            if item is None:
+                break
+            pending[pool.submit(worker, item)] = item
+        STOP_CONTROLLER.set_active_inflight(len(pending))
         while pending:
-            future = next(as_completed(pending))
-            item = pending.pop(future)
-            try:
-                yield item, future.result(), None
-            except Exception as exc:
-                yield item, None, exc
-            following = next(iterator, None)
-            if following is not None:
-                pending[pool.submit(worker, following)] = following
+            stopping = STOP_CONTROLLER.stop_requested() or interrupted_exc is not None
+            if stopping:
+                deadline = STOP_CONTROLLER.grace_deadline()
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    poll_timeout = min(0.5, rem)
+                else:
+                    poll_timeout = 0.5
+            else:
+                poll_timeout = 0.5
+            done, _ = wait(pending, timeout=poll_timeout, return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+            for future in done:
+                item = pending.pop(future)
+                STOP_CONTROLLER.set_active_inflight(len(pending))
+                try:
+                    value = future.result()
+                    exc = None
+                except RunInterrupted as intr:
+                    interrupted_exc = intr
+                    continue
+                except Exception as exc_obj:
+                    value = None
+                    exc = exc_obj
+                yield item, value, exc
+                if not (STOP_CONTROLLER.stop_requested() or interrupted_exc is not None):
+                    following = next(iterator, None)
+                    if following is not None:
+                        pending[pool.submit(worker, following)] = following
+                        STOP_CONTROLLER.set_active_inflight(len(pending))
+        if STOP_CONTROLLER.stop_requested() or interrupted_exc is not None:
+            abandoned = sum(1 for fut in pending if not fut.done())
+            STOP_CONTROLLER.add_abandoned_inflight(abandoned)
+            STOP_CONTROLLER.set_active_inflight(0)
+            pool.shutdown(wait=False, cancel_futures=True)
+            pool_closed = True
+            total_abandoned = STOP_CONTROLLER.abandoned_inflight()
+            msg = (
+                str(interrupted_exc)
+                if interrupted_exc is not None and str(interrupted_exc) and total_abandoned == 0
+                else f"收到中断信号，已停止派发新任务并保留断点（放弃在途请求 {total_abandoned} 个）"
+            )
+            raise RunInterrupted(msg, abandoned_inflight=total_abandoned)
+        STOP_CONTROLLER.set_active_inflight(0)
+        pool.shutdown(wait=True)
+        pool_closed = True
+    finally:
+        STOP_CONTROLLER.set_active_inflight(0)
+        if not pool_closed:
+            if STOP_CONTROLLER.stop_requested() or interrupted_exc is not None:
+                abandoned = sum(1 for fut in pending if not fut.done())
+                STOP_CONTROLLER.add_abandoned_inflight(abandoned)
+                pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                pool.shutdown(wait=True, cancel_futures=True)

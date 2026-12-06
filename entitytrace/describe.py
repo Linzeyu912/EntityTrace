@@ -22,13 +22,14 @@ from .corrections import (
     partition_active_corrections,
 )
 from .discovery import plan_tasks
+from .interrupt import STOP_CONTROLLER
 from .life_stages import (
     TRIGGER_SOURCE_LIFE_STAGE,
     TRIGGER_SOURCE_TIME_JUMP,
     detect_narrative_time_jumps,
     infer_life_stage_cuts,
 )
-from .models import BudgetError, ModelError, Models, RequestBudget, bounded_map
+from .models import BudgetError, ModelError, Models, RequestBudget, RunInterrupted, bounded_map
 from .persona_hints import propose_persona_link_hints
 from .query import MAX_LIMIT, _load_roster_snapshot, query_rank
 from .storage import Store
@@ -36,6 +37,7 @@ from .timeline_profiles import build_entity_timeline_profiles
 from .util import digest, dumps, utc_now, write_json
 
 DESCRIBE_VERSION = "describe-v7"
+_HEARTBEAT_INTERVAL_SECONDS = 5.0
 MAX_QUOTE_CHARS = 120
 VERIFY_BATCH = 12
 VERIFY_DECISION_BATCH = 8
@@ -2086,9 +2088,9 @@ def _metrics(store: Store, run_id: str, describe_id: str, wall_seconds: float) -
         prompt_tokens += int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
         completion_tokens += int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
     return {
-        "requests": requests,
-        "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
+        "prompt_tokens": prompt_tokens,
+        "requests": requests,
         "wall_seconds": round(wall_seconds, 4),
     }
 
@@ -2583,6 +2585,7 @@ def _export_document(
             "reason": row["reason"],
             "data": json.loads(row["data"]),
         })
+    normalized_stats = {k: stats[k] for k in sorted(stats)} if isinstance(stats, dict) else stats
     document = {
         "describe_id": describe_id,
         "run_id": run_id,
@@ -2596,7 +2599,7 @@ def _export_document(
         "verification": verification,
         "event_verification": event_verification,
         "persistence": _persistence_summary(store, describe_id, persistence_enabled),
-        "stats": stats,
+        "stats": normalized_stats,
     }
     if persona_hints:
         if snap is not None and source_text:
@@ -3377,12 +3380,16 @@ def _run_verify(
     decision_mode: str,
     dec_state: _DescribeDecisionState,
     verify_worker,
+    on_total=None,
+    on_tick=None,
 ) -> tuple[int, int]:
     if not use_decision or dec_state.tripped:
         verify_tasks = build_verify_tasks(
             describe_id, voted_facts, entity_kinds, entity_names, text, chapters,
             passes=verify,
         )
+        if on_total is not None:
+            on_total(len(verify_tasks))
         completed_ids = {
             row["id"] for row in store.rows(
                 "SELECT id FROM describe_tasks WHERE describe_id=? AND status='completed'",
@@ -3400,6 +3407,8 @@ def _run_verify(
                 if isinstance(verror, ModelError):
                     _save_verify_result(store, describe_id, vtask, [], {"error": "invalid-output"})
                     verify_completed_new += 1
+                    if on_tick is not None:
+                        on_tick()
                     continue
                 raise verror
             _save_verify_result(
@@ -3410,6 +3419,8 @@ def _run_verify(
                 {"request_id": vresult["request_id"]},
             )
             verify_completed_new += 1
+            if on_tick is not None:
+                on_tick()
         _finalize_verify(store, describe_id, verify_tasks, verify)
         return len(verify_tasks), verify_completed_new
 
@@ -3424,6 +3435,8 @@ def _run_verify(
         if len({p for p in existing_passes.get(str(fact["id"]), set()) if 0 <= p < verify}) < verify
     ]
     if not pending_facts:
+        if on_total is not None:
+            on_total(0)
         _finalize_verify(
             store, describe_id, [], verify,
             fact_ids=[str(f["id"]) for f in voted_facts],
@@ -3433,6 +3446,8 @@ def _run_verify(
     dec_batches = build_verify_decision_batches(
         describe_id, pending_facts, entity_kinds, entity_names, text, chapters,
     )
+    if on_total is not None:
+        on_total(len(dec_batches))
     fallback_facts: list[dict] = []
     verify_completed_new = 0
 
@@ -3498,6 +3513,8 @@ def _run_verify(
                     ),
                 )
         verify_completed_new += 1
+        if on_tick is not None:
+            on_tick()
 
     fb_tasks: list[dict] = []
     if fallback_facts:
@@ -3505,6 +3522,8 @@ def _run_verify(
             describe_id, fallback_facts, entity_kinds, entity_names, text, chapters,
             passes=verify,
         )
+        if on_total is not None:
+            on_total(len(dec_batches) + len(fb_tasks))
         completed_ids = {
             row["id"] for row in store.rows(
                 "SELECT id FROM describe_tasks WHERE describe_id=? AND status='completed'",
@@ -3521,6 +3540,8 @@ def _run_verify(
                 if isinstance(verror, ModelError):
                     _save_verify_result(store, describe_id, vtask, [], {"error": "invalid-output"})
                     verify_completed_new += 1
+                    if on_tick is not None:
+                        on_tick()
                     continue
                 raise verror
             _save_verify_result(
@@ -3531,6 +3552,8 @@ def _run_verify(
                 {"request_id": vresult["request_id"]},
             )
             verify_completed_new += 1
+            if on_tick is not None:
+                on_tick()
 
     _finalize_verify(
         store,
@@ -3561,12 +3584,16 @@ def _run_event_verify(
     decision_mode: str,
     dec_state: _DescribeDecisionState,
     event_verify_worker,
+    on_total=None,
+    on_tick=None,
 ) -> tuple[int, int]:
     if not use_decision or dec_state.tripped:
         event_verify_tasks = build_event_verify_tasks(
             describe_id, voted_events, entity_kinds, entity_names, text, chapters,
             passes=verify, facts_by_pass=facts_by_pass,
         )
+        if on_total is not None:
+            on_total(len(event_verify_tasks))
         completed_ids = {
             row["id"] for row in store.rows(
                 "SELECT id FROM describe_tasks WHERE describe_id=? AND status='completed'",
@@ -3590,6 +3617,8 @@ def _run_event_verify(
                         store, describe_id, evtask, [], {"error": "invalid-output"},
                     )
                     event_verify_completed_new += 1
+                    if on_tick is not None:
+                        on_tick()
                     continue
                 raise everror
             _save_event_verify_result(
@@ -3600,6 +3629,8 @@ def _run_event_verify(
                 {"request_id": evresult["request_id"]},
             )
             event_verify_completed_new += 1
+            if on_tick is not None:
+                on_tick()
         _finalize_event_verify(
             store,
             describe_id,
@@ -3629,6 +3660,8 @@ def _run_event_verify(
         if len({p for p in existing_passes.get(str(ev["id"]), set()) if 0 <= p < verify}) < verify
     ]
     if not pending_events:
+        if on_total is not None:
+            on_total(0)
         _finalize_event_verify(
             store,
             describe_id,
@@ -3645,6 +3678,8 @@ def _run_event_verify(
         describe_id, pending_events, entity_kinds, entity_names, text, chapters,
         facts_by_pass=facts_by_pass,
     )
+    if on_total is not None:
+        on_total(len(dec_batches))
     fallback_events: list[dict] = []
     event_verify_completed_new = 0
 
@@ -3722,6 +3757,8 @@ def _run_event_verify(
                     ),
                 )
         event_verify_completed_new += 1
+        if on_tick is not None:
+            on_tick()
 
     fb_tasks: list[dict] = []
     if fallback_events:
@@ -3729,6 +3766,8 @@ def _run_event_verify(
             describe_id, fallback_events, entity_kinds, entity_names, text, chapters,
             passes=verify, facts_by_pass=facts_by_pass,
         )
+        if on_total is not None:
+            on_total(len(dec_batches) + len(fb_tasks))
         completed_ids = {
             row["id"] for row in store.rows(
                 "SELECT id FROM describe_tasks WHERE describe_id=? AND status='completed'",
@@ -3749,6 +3788,8 @@ def _run_event_verify(
                         store, describe_id, evtask, [], {"error": "invalid-output"},
                     )
                     event_verify_completed_new += 1
+                    if on_tick is not None:
+                        on_tick()
                     continue
                 raise everror
             _save_event_verify_result(
@@ -3759,6 +3800,8 @@ def _run_event_verify(
                 {"request_id": evresult["request_id"]},
             )
             event_verify_completed_new += 1
+            if on_tick is not None:
+                on_tick()
 
     _finalize_event_verify(
         store,
@@ -3783,6 +3826,9 @@ def _run_persistence(
     text: str,
     chapters: list[dict],
     concurrency: int,
+    *,
+    on_total=None,
+    on_tick=None,
 ) -> int:
     """对有保留事实的实体逐实体打持久性标签；复用 describe_tasks 支持断点续跑。
 
@@ -3837,6 +3883,8 @@ def _run_persistence(
             },
         })
 
+    if on_total is not None:
+        on_total(len(tasks))
     completed_ids = {
         row["id"] for row in store.rows(
             "SELECT id FROM describe_tasks WHERE describe_id=? AND status='completed'",
@@ -3869,6 +3917,8 @@ def _run_persistence(
                      str(error)[:200]),
                 )
                 written += 1
+                if on_tick is not None:
+                    on_tick()
                 continue
             raise error
         labels: dict[str, str | None] = {}
@@ -3887,6 +3937,8 @@ def _run_persistence(
              "completed", dumps({"labels": labels, "request_id": result["request_id"]}), None),
         )
         written += 1
+        if on_tick is not None:
+            on_tick()
     return written
 
 
@@ -4032,24 +4084,82 @@ def run_describe(
     if dec_public is not None:
         config["decision"] = dec_public
     prev_completed_wall: float | None = None
+    wall_seconds_prior = 0.0
+    attempt = 1
     prev_rows = store.rows("SELECT state FROM describe_runs WHERE id=?", (describe_id,))
     if prev_rows:
         try:
             prev_state = json.loads(prev_rows[0]["state"]) if prev_rows[0]["state"] else None
         except (TypeError, ValueError):
             prev_state = None
-        if isinstance(prev_state, dict) and prev_state.get("status") == "completed":
-            prev_stats = prev_state.get("stats")
-            prev_wall = prev_stats.get("wall_seconds") if isinstance(prev_stats, dict) else None
-            if (
-                isinstance(prev_wall, (int, float))
-                and not isinstance(prev_wall, bool)
-                and math.isfinite(prev_wall)
-                and prev_wall >= 0
-            ):
-                prev_completed_wall = float(prev_wall)
+        if isinstance(prev_state, dict):
+            prev_status = prev_state.get("status")
+            if prev_status == "completed":
+                prev_stats = prev_state.get("stats")
+                prev_wall = prev_stats.get("wall_seconds") if isinstance(prev_stats, dict) else None
+                if (
+                    isinstance(prev_wall, (int, float))
+                    and not isinstance(prev_wall, bool)
+                    and math.isfinite(prev_wall)
+                    and prev_wall >= 0
+                ):
+                    prev_completed_wall = float(prev_wall)
+            elif prev_status in ("running", "interrupted", "failed"):
+                raw_accum = prev_state.get("wall_seconds_accum")
+                if (
+                    isinstance(raw_accum, (int, float))
+                    and not isinstance(raw_accum, bool)
+                    and math.isfinite(raw_accum)
+                    and raw_accum >= 0
+                ):
+                    wall_seconds_prior = float(raw_accum)
+            raw_attempt = prev_state.get("attempt")
+            if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt >= 1:
+                attempt = raw_attempt + 1
+            elif prev_status in ("running", "interrupted", "failed"):
+                attempt = 2
+
+    progress_totals: dict[str, int | None] = {
+        "d1_total": None,
+        "verify_total": 0 if verify not in (1, 3) else None,
+        "event_verify_total": 0 if verify not in (1, 3) else None,
+        "persistence_total": 0 if persistence != 1 else None,
+    }
+    hb_begin = time.perf_counter()
+    last_heartbeat_hb = hb_begin
+
+    def _build_runtime_state(status: str, *, hb_iso: str, error_msg: str | None = None, now_hb: float | None = None) -> dict:
+        cur_hb = time.perf_counter() if now_hb is None else now_hb
+        accum = round(wall_seconds_prior + max(0.0, cur_hb - hb_begin), 4)
+        payload: dict = {
+            "status": status,
+            "views": views,
+            "verify": verify,
+            "attempt": attempt,
+            "wall_seconds_prior": round(wall_seconds_prior, 4),
+            "wall_seconds_accum": accum,
+            "heartbeat_at": hb_iso,
+            "progress": dict(progress_totals),
+        }
+        if error_msg is not None:
+            payload["error"] = error_msg[:300]
+        return payload
+
+    def _write_runtime_state(status: str = "running", *, force: bool = False, error_msg: str | None = None) -> None:
+        nonlocal last_heartbeat_hb
+        now_hb = time.perf_counter()
+        if status == "running" and not force and (now_hb - last_heartbeat_hb) < _HEARTBEAT_INTERVAL_SECONDS:
+            return
+        hb_iso = utc_now()
+        payload = _build_runtime_state(status, hb_iso=hb_iso, error_msg=error_msg, now_hb=now_hb)
+        store.execute(
+            "UPDATE describe_runs SET state=?,updated=? WHERE id=?",
+            (dumps(payload), hb_iso, describe_id),
+        )
+        last_heartbeat_hb = now_hb
+
     now = utc_now()
-    running_state = {"status": "running", "views": views, "verify": verify}
+    running_state = _build_runtime_state("running", hb_iso=now)
     store.execute(
         "INSERT OR IGNORE INTO describe_runs VALUES(?,?,?,?,?,?)",
         (describe_id, run_id, dumps(config), dumps(running_state), now, now),
@@ -4067,6 +4177,8 @@ def run_describe(
     )
     for task in tasks:
         task["text"] = text
+    progress_totals["d1_total"] = len(tasks)
+    _write_runtime_state("running", force=True)
 
     existing = {
         row["id"]: row
@@ -4126,6 +4238,8 @@ def run_describe(
     verify_task_count = 0
     event_verify_task_count = 0
     try:
+        if STOP_CONTROLLER.stop_requested():
+            raise RunInterrupted(abandoned_inflight=STOP_CONTROLLER.abandoned_inflight())
         for task, result, error in bounded_map(pending, worker, concurrency):
             if error is not None:
                 if isinstance(error, BudgetError):
@@ -4137,6 +4251,7 @@ def run_describe(
                     _save_task_result(store, describe_id, task, [], [], [review],
                                       {"error": "invalid-output", "review_id": review["id"]})
                     completed_new += 1
+                    _write_runtime_state("running")
                     continue
                 raise error
             _save_task_result(store, describe_id, task, result["facts"], result["events"],
@@ -4147,8 +4262,11 @@ def run_describe(
                                   "reviews": len(result["reviews"]),
                               })
             completed_new += 1
+            _write_runtime_state("running")
 
         if verify in (1, 3):
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted(abandoned_inflight=STOP_CONTROLLER.abandoned_inflight())
             voted_facts = vote_facts(
                 _raw_facts_with_views(store, describe_id), views=views, field="facet",
             )
@@ -4162,6 +4280,11 @@ def run_describe(
                 )
                 for ent in top_entities
             }
+
+            def _set_verify_total(n: int) -> None:
+                progress_totals["verify_total"] = int(n)
+                _write_runtime_state("running", force=True)
+
             verify_task_count, verify_completed_new = _run_verify(
                 store,
                 models,
@@ -4178,8 +4301,12 @@ def run_describe(
                 decision_mode=resolved_decision_mode,
                 dec_state=dec_state,
                 verify_worker=verify_worker,
+                on_total=_set_verify_total,
+                on_tick=lambda: _write_runtime_state("running"),
             )
 
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted(abandoned_inflight=STOP_CONTROLLER.abandoned_inflight())
             vote_rows = store.rows(
                 "SELECT fact_id, pass, verdict FROM fact_verify_votes WHERE describe_id=?",
                 (describe_id,),
@@ -4205,6 +4332,11 @@ def run_describe(
             voted_events = vote_facts(
                 _raw_events_with_views(store, describe_id), views=views, field="event_type",
             )
+
+            def _set_event_verify_total(n: int) -> None:
+                progress_totals["event_verify_total"] = int(n)
+                _write_runtime_state("running", force=True)
+
             event_verify_task_count, event_verify_completed_new = _run_event_verify(
                 store,
                 models,
@@ -4223,9 +4355,13 @@ def run_describe(
                 decision_mode=resolved_decision_mode,
                 dec_state=dec_state,
                 event_verify_worker=event_verify_worker,
+                on_total=_set_event_verify_total,
+                on_tick=lambda: _write_runtime_state("running"),
             )
 
         if persistence == 1:
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted(abandoned_inflight=STOP_CONTROLLER.abandoned_inflight())
             if verify not in (1, 3):
                 voted_facts = vote_facts(
                     _raw_facts_with_views(store, describe_id), views=views, field="facet",
@@ -4241,17 +4377,28 @@ def run_describe(
                 )
                 for ent in top_entities
             }
+
+            def _set_persistence_total(n: int) -> None:
+                progress_totals["persistence_total"] = int(n)
+                _write_runtime_state("running", force=True)
+
             persistence_completed_new = _run_persistence(
                 store, models, describe_id, active_facts,
                 entity_kinds, entity_names, text, chapters, concurrency,
+                on_total=_set_persistence_total,
+                on_tick=lambda: _write_runtime_state("running"),
             )
     except Exception as exc:
-        store.execute(
-            "UPDATE describe_runs SET state=?,updated=? WHERE id=?",
-            (dumps({"status": "failed", "views": views, "verify": verify,
-                    "error": str(exc)[:300]}),
-             utc_now(), describe_id),
+        is_interrupted = isinstance(exc, RunInterrupted) or (
+            isinstance(exc, BudgetError) and exc.category == "interrupted"
         )
+        _write_runtime_state(
+            "interrupted" if is_interrupted else "failed",
+            force=True,
+            error_msg=str(exc) or ("收到中断信号，已停止派发新任务并保留断点" if is_interrupted else type(exc).__name__),
+        )
+        exc.et_describe_id = describe_id  # type: ignore[attr-defined]
+        exc.et_run_id = run_id  # type: ignore[attr-defined]
         raise
 
     elapsed = time.monotonic() - begin
@@ -4262,7 +4409,7 @@ def run_describe(
         and event_verify_completed_new == 0
         and persistence_completed_new == 0
     )
-    effective_wall = prev_completed_wall if is_pure_cache_replay else elapsed
+    effective_wall = prev_completed_wall if is_pure_cache_replay else (wall_seconds_prior + elapsed)
     stats = _metrics(store, run_id, describe_id, effective_wall)
     try:
         active_user, _, _, _ = partition_active_corrections(store.corrections(run_id))

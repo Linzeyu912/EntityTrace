@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from entitytrace.cli import main as cli_main
-from entitytrace.models import ModelError, Models
+from entitytrace.models import ModelError, Models, RunInterrupted
 from entitytrace.pipeline import ALLOWED_ERROR_CATEGORIES
 from entitytrace.storage import Store
 from entitytrace.util import dumps
@@ -594,7 +594,29 @@ class CliContractStageFTests(unittest.TestCase):
         self.assertFalse(doc_loc["error"]["retryable"])
         seen_categories.add(doc_loc["error"]["category"])
 
-        # 8 个允许类别全部实测覆盖且无任何越界类别
+        # 9) interrupted（用户中断 -> exit=2, retryable=True, 含 resume 字段）
+        class InterruptingDiscoveryModels(ContractFakeModels):
+            def generate(self, system, state, stage, validate, *args, **kwargs):
+                if stage == "discovery":
+                    raise RunInterrupted("收到中断信号，已停止派发新任务并保留断点")
+                return super().generate(system, state, stage, validate, *args, **kwargs)
+
+        intr_db = self.root / "interrupted.sqlite3"
+        rc_intr, out_intr, _ = self._invoke([
+            "run", str(self.input_path),
+            "--db", str(intr_db),
+            "--output", str(self.out_root),
+            "--config", str(self.cfg_path),
+            "--json",
+        ], models_cls=InterruptingDiscoveryModels)
+        self.assertEqual(rc_intr, 2)
+        doc_intr = self._assert_single_json_line(out_intr)
+        self.assertEqual(doc_intr["error"]["category"], "interrupted")
+        self.assertTrue(doc_intr["error"]["retryable"])
+        self.assertTrue(doc_intr["resume"]["resumable"])
+        seen_categories.add(doc_intr["error"]["category"])
+
+        # 全部允许类别均已实测覆盖且无任何越界类别
         self.assertEqual(seen_categories, set(ALLOWED_ERROR_CATEGORIES))
 
     def test_groups_v2_run_rejected_by_readonly_queries_with_input_category(self):

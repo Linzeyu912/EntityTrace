@@ -25,8 +25,8 @@ EntityTrace 是面向 agent 的插件，提供小说实体发现、身份判断�
 
 | 环节 | 当前可用 | 后续补齐 |
 | --- | --- | --- |
-| 启动与恢复 | `run` 执行全文处理（`--json` 输出单行 `entitytrace.v1` 回执），相同输入与配置复用断点；支持 `--max-requests`、`--max-seconds` 预算与连续断网停止 | 后台异步任务提交、轮询与取消接口 |
-| 读取与取证 | `status`、`entities`（含 `--surface`）、`entity`、`review`、`rank`、`quote` 按需只读查询（实时重放有效更正并带 `result_revision`），以及 `export` 重导出完整产物 | 跨进程并发读写同库的锁隔离 |
+| 启动与恢复 | `run` 执行全文处理（`--json` 输出单行 `entitytrace.v1` 回执），相同输入与配置复用断点；支持 `--max-requests`、`--max-seconds` 预算、连续断网停止及 `Ctrl+C` / `SIGINT` / `SIGTERM` / `SIGBREAK` 优雅中断收尾（`--grace-seconds`，退出码 `2`／双击 `130`） | 后台异步任务提交与托管调度接口 |
+| 读取与取证 | `progress`（严格只读查询运行或描述的断点进度、活跃度与累计耗时，支持写库并发查看）、`status`、`entities`（含 `--surface`）、`entity`、`review`、`rank`、`quote` 按需只读查询（实时重放有效更正并带 `result_revision`），以及 `export` 重导出完整产物 | 跨进程并发写入同库的锁隔离 |
 | 待审与更正 | `review.json` 按 `impact` 降序提供问题编号与证据；已完成名册运行支持 `correct` 叠加式更正、待审消解（`--resolves`）、`--expect-revision` 版本校验与撤回（零模型调用） | 章节识别阻断项的人工交互修正入口 |
 | 分阶段描述 | `describe` 按全书或章节范围 top-K 实体执行多遍轮换抽取、过半表决、持有者引文补全、事实与事件逐条复核及确定性非空阶段切分（只给原文事实与空缺清单，不推断补全） | 扩展组织标志与场景环境音等附加维度 |
 | 宿主接入 | 有命令执行和文件访问能力的 agent 可按本文与 [宿主调用说明](plugin/README.md) 调用 CLI | 按需核实特定宿主平台协议封装 |
@@ -40,7 +40,7 @@ EntityTrace 是面向 agent 的插件，提供小说实体发现、身份判断�
 | 步骤 | 执行者 | 实际行为 |
 | --- | --- | --- |
 | 导入 TXT | 本地程序 | 保存原始字节、冻结文本及指纹，建立 Unicode 码点地址 |
-| 章节识别 | 本地程序候选筛选 + DeepSeek 按 ID 标注 + 本地结构核验 | 提取整行短候选并经非标题句法确定性预筛后并发标注（`temperature=0`），再经“标题后须有正文（含无正文卷／部标题改判）”与“章号连续（含按原文原始候选补齐唯一未标注章题缺口）”两条确定性结构核验确认 |
+| 章节识别 | 本地程序候选筛选 + DeepSeek 按 ID 标注 + 本地结构核验 | 提取整行短候选并经非标题句法确定性预筛后并发标注（`temperature=0`），标注后确定性否决“说话人：引号/省略号/破折号”对话行（记 `vetoed_dialogue_line`），再经“标题后须有正文（含无正文卷／部标题改判）”与“章号连续（含按原文原始候选补齐唯一未标注章题缺口与夹心无编号章非阻塞提示）”两条确定性结构核验确认 |
 | 地址核验 | 本地程序 | 检查章节范围完整覆盖原文，再建立发现任务 |
 | 提及发现 | DeepSeek + 本地并发任务池 | 各章独立发现称呼与引用，长章拆任务；逐字核对提及地址 |
 | 章内归并（C1） | DeepSeek + 本地结构与边界校验 | 按发现片段整段上下文将称呼归入章内对象，区分专名／称谓／描述词，支持逐提及例外指派与非实体建议 |
@@ -76,16 +76,18 @@ python -X utf8 -m entitytrace run "D:\小说\样本.txt" --identity-algorithm gr
 - `--generator deepseek|openai`：生成服务商，默认读取 `GENERATOR_PROVIDER`（缺省 `deepseek`）。
 - `--identity-algorithm roster|groups-v2`：身份归组算法，默认 `roster`（`entity-roster-v1`）；`groups-v2` 为旧版实体组消歧。
 - `--max-requests N`、`--max-seconds S`：单次运行的新网络请求上限与运行秒数上限，默认不限（宿主需要设置单次预算时，可按实测约每万字 10—17 次请求、14—18 秒估算）；另内置连续 9 次传输层网络失败自动熔断停止。
+- `--grace-seconds G`：收到首次中断信号（`Ctrl+C` / `SIGINT` / `SIGTERM` / Windows `SIGBREAK`）后停止派发新任务并等待在途请求收尾落盘的最大秒数（范围 `0—120`，默认 `20`，同样适用于非 `--rebind` 的 `describe`）。首次中断优雅退出并返回退出码 `2` 与含 `resume` 的 JSON 回执；再次发送中断信号则立即硬退出，退出码 `130`（SQLite WAL 短事务保证已落盘断点完好，同命令可续跑）。
 - `--encoding`、`--task-chars`、`--discovery-concurrency`、`--decision-concurrency`：输入编码、发现任务长度预算与各生成／Decision 服务单进程并发上限。
 - `--decision auto|on|off`：TypeSafe Decision 封闭集提速开关，默认读取 `ENTITYTRACE_DECISION_MODE`（缺省 `auto`：有 `TYPESAFE_API_KEY` 自动启用并在非预算异常时软熔断回退生成链路，无 key 静默纯生成）；`on` 强制要求凭证，`off` 显式关闭。
 - `--stop-after chapters|discovery|identity`：在指定阶段完成后停止。
 - `--json`：将进度日志全部写往 stderr，stdout 仅在结束时输出一行 `entitytrace.v1` JSON 回执（不加 `--json` 时 `run` 的 stdout 文本保持原样）。
 - `--identity-rounds`（1—24，默认 12）、`--group-candidates`（1—3，默认 3）：**仅对 `--identity-algorithm groups-v2` 生效**。
 
-退出码约定（适用于 `run`、只读查询命令与 `correct`；与旧版“所有失败或未完成一律返回 `2`”的行为不同，现按数据状态区分 `1` 与 `2`，是否自动重试以 JSON 回执的 `error.retryable` 为准）：
-- `0`：计算或命令完成（含 `completed` 与带待审的 `completed_with_review`、查询成功、`correct` 成功）。
-- `2`：数据库中留有**可续跑的断点**（包括网络中断 `network`、预算耗尽 `budget`、阶段内模型输出连续格式错误 `model_output`（注：C3 链接任务若连续返回非法输出则自动将该任务待链项转待审，不阻断阶段完成）、额度耗尽 `quota`，以及 `--stop-after` 阶段断点）。注意：`quota` 退出码虽为 `2`（保留已完成缓存与断点），但 `error.retryable=false`，宿主不得自动重跑。
-- `1`：**无可续跑的断点**，或命令被拒绝（包括输入文件缺失／解码失败或章节结构阻断 `input`、配置缺失或鉴权失败 `config`、未知 `run_id`、非法参数、`groups-v2` 运行不支持查询、结果版本过期 `conflict` 及本地校验异常 `local`，`retryable` 均为 `false`）。章节阶段先对跳号缺口按原文唯一未标注章题候选确定性补齐（`result="gap_filled"`，并对后接章／附章的无正文卷／部标题改判为 `volume`、`result="adopted_as_volume"`），再按原文证据分级处理章号异常：原文跳号（区间内找不到缺失章号）或回退后按新章题连续递增记为非阻断提示（`blocking=false`，`chapters` 仍标为 `complete=true`）；无法唯一补齐且区间内存在缺失章号的疑似标题或重复章节记为阻断待审（`blocking=true`），回执报 `error.category="input"`、`retryable=false`（退出码 `1`，重跑命中缓存结果相同，不可自动重试，可通过 `review --stage chapters` 核查）。
+退出码约定（适用于 `run`、只读查询命令、`progress`、`describe` 与 `correct`；按数据状态区分 `0`、`1`、`2` 与硬退出 `130`，是否自动重试以 JSON 回执的 `error.retryable` 为准）：
+- `0`：计算或命令完成（含 `completed` 与带待审的 `completed_with_review`、查询成功、`progress` 成功、`correct` 成功）。
+- `2`：数据库中留有**可续跑的断点**（包括优雅中断 `interrupted`（`retryable=true`，回执附 `resume` 续跑摘要与 `progress` 查询命令）、网络中断 `network`、预算耗尽 `budget`、阶段内模型输出连续格式错误 `model_output`（注：C3 链接任务若连续返回非法输出则自动将该任务待链项转待审，不阻断阶段完成）、额度耗尽 `quota`，以及 `--stop-after` 阶段断点）。注意：`quota` 退出码虽为 `2`（保留已完成缓存与断点），但 `error.retryable=false`，宿主不得自动重跑。
+- `130`：运行期间连续收到两次中断信号（双击 `Ctrl+C` / `SIGINT` / `SIGTERM` / `SIGBREAK`）触发立即硬退出，stdout 不保证输出 JSON；SQLite WAL 短事务保证已落盘断点完好，同命令仍可续跑。
+- `1`：**无可续跑的断点**，或命令被拒绝（包括输入文件缺失／解码失败或章节结构阻断 `input`、配置缺失或鉴权失败 `config`、未知 `run_id`/`describe_id`、非法参数、`groups-v2` 运行不支持查询、结果版本过期 `conflict` 及本地校验异常 `local`，`retryable` 均为 `false`）。章节阶段先在标注后确定性否决对话行（`result="vetoed_dialogue_line"`），再对跳号缺口按原文唯一未标注章题候选确定性补齐（`result="gap_filled"`，并对后接章／附章的无正文卷／部标题改判为 `volume`、`result="adopted_as_volume"`），再按原文证据分级处理章号异常：原文跳号（区间内找不到缺失章号）、回退后按新章题连续递增或夹在连续章号之间的无编号章节记为非阻断提示（`blocking=false`，`chapters` 仍标为 `complete=true`）；无法唯一补齐且区间内存在缺失章号的疑似标题或重复章节记为阻断待审（`blocking=true`），回执报 `error.category="input"`、`retryable=false`（退出码 `1`，重跑命中缓存结果相同，不可自动重试，可通过 `review --stage chapters` 核查）。
 
 ## 输出与回溯
 
@@ -116,6 +118,7 @@ python -X utf8 -m entitytrace run "D:\小说\样本.txt" --identity-algorithm gr
 从数据库按需只读查询、取回原文或重新导出，不调用模型（将 `运行编号` 替换为完整值；只读查询默认输出单行 `entitytrace.v1` JSON，实时通过内存 `build_export_bundle` 构建并带最新 `result_revision`，仅支持 `entity-roster-v1` 运行）：
 
 ```powershell
+python -X utf8 -m entitytrace progress 运行编号或描述编号 --db 数据库路径
 python -X utf8 -m entitytrace status 运行编号
 python -X utf8 -m entitytrace entities 运行编号 --kind person --min-mentions 5 --limit 50 --offset 0
 python -X utf8 -m entitytrace entities 运行编号 --surface "称呼"
@@ -127,7 +130,7 @@ python -X utf8 -m entitytrace quote 运行编号 100 120
 python -X utf8 -m entitytrace export 运行编号
 ```
 
-分页查询（`entities`、`entity`、`review`、`rank`）的 `--limit` 默认 `50`、上限 `200`（超限按 `input` 拒绝，退出码 `1`），响应含 `total` 与 `next_offset`（无下一页时为 `null`）；`rank` 按 `sqrt(范围内提及数 × 范围内章节数)` 对范围内至少出现一次的实体排序，`--from-chapter`／`--to-chapter` 为正文章序（只计 `kind=="chapter"` 条目，两端含，缺省全书含卷题区间提及），`--kind` 限定粗类，每项返回 `kind_rank`、`score`、`mention_count_in_range`、`chapter_count_in_range`、`first_chapter_id`、`last_chapter_id`、`span_chapters`；`entity` 的 `snippet` 上下文上限 `400` 码点且不跨章节边界；`quote` 不加 `--json` 时纯文本输出保持原样。
+`progress <run_id|describe_id> --db <路径>` 使用 SQLite 严格只读连接，不构建查询快照、不写入任何表（查询前后数据库与 `-wal` 字节不变，可在另一进程正在写库时并发查看），自动识别运行编号或描述编号，返回当前状态（`completed` / `interrupted` / `stopped` / `failed` / `running_or_killed` / `not_started`）、是否可续跑（`resumable` 与 `resume_hint`）、活跃度（`liveness`）、累计耗时（`elapsed`）及各阶段完成/剩余任务计数（`stages`）；不存在的编号返回 `input` 类错误（退出码 `1`）。分页查询（`entities`、`entity`、`review`、`rank`）的 `--limit` 默认 `50`、上限 `200`（超限按 `input` 拒绝，退出码 `1`），响应含 `total` 与 `next_offset`（无下一页时为 `null`）；`rank` 按 `sqrt(范围内提及数 × 范围内章节数)` 对范围内至少出现一次的实体排序，`--from-chapter`／`--to-chapter` 为正文章序（只计 `kind=="chapter"` 条目，两端含，缺省全书含卷题区间提及），`--kind` 限定粗类，每项返回 `kind_rank`、`score`、`mention_count_in_range`、`chapter_count_in_range`、`first_chapter_id`、`last_chapter_id`、`span_chapters`；`entity` 的 `snippet` 上下文上限 `400` 码点且不跨章节边界；`quote` 不加 `--json` 时纯文本输出保持原样。
 
 ### 描述事实抽取（`describe`）
 
@@ -148,7 +151,7 @@ python -X utf8 -m entitytrace describe 运行编号 --db 数据库路径 --rebin
 - `--decision auto|on|off`、`--decision-concurrency N` 同样作用于 `describe`（或通过 `ENTITYTRACE_DECISION_MODE` 设置）：未配置 `TYPESAFE_API_KEY` 时 `auto` 与 `off` 均不写入 Decision 配置，保持 `describe_id` 一致。
 - `--persistence {0,1}` 默认 `1`：抽取与复核完成后，对有保留事实的实体逐实体请求一次持久性标签（`trait` 固有／长期、`stage` 阶段性、`scene` 单场），导出每条事实的 `persistence` 字段、实体级 `persistence_counts`（`trait`/`stage`/`scene`/`unlabeled` 四项之和等于事实数）与顶层 `persistence` 汇总（`enabled`、`requests`、`failed_entities`）；标签只作导出注释，不删除事实、不参与 `stages` 切分；单实体输出非法不阻断导出（该实体计入 `failed_entities`，事实 `persistence` 为 `null`），任务按编号续跑。`0` 关闭时不发标签请求，且 `describe_id` 与旧版 `describe-v6` 逐位一致。
 - 相同上游运行、top-K 名单、章节范围、`--views`、`--entities-per-request`、`--verify`、`--persistence` 与实际生效的模型／Decision 配置得到相同 `describe_id`，自动续跑已完成任务；更换其中任一项或生效配置会得到新编号。需要独立冷跑时使用新的 `--db` 副本。
-- 成功时 stdout 输出单行 JSON：`{"ok":true,"describe_id":...,"run_id":...,"views":...,"entities_per_request":...,"verify":...,"chapter_range":{...},"counts":{"tasks","facts","events","stages","multi_stage_entities","reviews","scene_appearances","persona_alias_hints"},"persistence":...,"out":...}`。`--out` 导出 `{describe_id, run_id, views, entities_per_request, top_k, kinds, chapter_range, entities, reviews, verification, event_verification, persistence, stats, persona_alias_hints}`；每个实体含 `facts`、`state_events`、`base_traits`（跨时期恒定底色事实）、`total_scene_appearances`、按确定性非空阶段规则切分的 `stages`（每项含 `stage_index`、`start`、`end`、`from_chapter`、`to_chapter`、`first_fact_chapter_id`、`last_fact_chapter_id`、`trigger_events`、`facts`、`gaps`、`inherited_traits`、`effective_gaps` 与阶段内严格时间单调的场景造型快照列表 `scene_appearances`，每条快照编号 `S{m}-L{r}` 并含 `appearance_index`、`stage_index`、`appearance_code`、`from_chapter`、`to_chapter`、`start`、`end`、`trigger_kind`、`trigger_summary`、`scene_facts`、`active_traits`、`scene_events`；有事实实体绝不产生零事实空壳阶段）与实体整体 `gaps`，`stats` 含请求数、token 与墙钟。
+- 成功时 stdout 输出单行 JSON：`{"ok":true,"describe_id":...,"run_id":...,"views":...,"entities_per_request":...,"verify":...,"chapter_range":{...},"counts":{"tasks","facts","events","stages","multi_stage_entities","reviews","scene_appearances","persona_alias_hints"},"persistence":...,"out":...}`。非 `--rebind` 执行支持 `--grace-seconds`（`0—120`，默认 `20`）优雅中断：首次信号停止派发并在收尾后输出含 `describe_id`、`error`（`category="interrupted"`、`retryable=true`）与 `resume` 的 JSON 回执，退出码 `2`；第二次信号硬退出，退出码 `130`。`--out` 导出 `{describe_id, run_id, views, entities_per_request, top_k, kinds, chapter_range, entities, reviews, verification, event_verification, persistence, stats, persona_alias_hints}`；每个实体含 `facts`、`state_events`、`base_traits`（跨时期恒定底色事实）、`total_scene_appearances`、按确定性非空阶段规则切分的 `stages`（每项含 `stage_index`、`start`、`end`、`from_chapter`、`to_chapter`、`first_fact_chapter_id`、`last_fact_chapter_id`、`trigger_events`、`facts`、`gaps`、`inherited_traits`、`effective_gaps` 与阶段内严格时间单调的场景造型快照列表 `scene_appearances`，每条快照编号 `S{m}-L{r}` 并含 `appearance_index`、`stage_index`、`appearance_code`、`from_chapter`、`to_chapter`、`start`、`end`、`trigger_kind`、`trigger_summary`、`scene_facts`、`active_traits`、`scene_events`；有事实实体绝不产生零事实空壳阶段）与实体整体 `gaps`。`stats` 统一按键名字母序输出（`completion_tokens`、`prompt_tokens`、`requests`、`wall_seconds`，使首次导出、零新任务复跑与 `--rebind` 原始字节一致）；运行期间按节流心跳（间隔 `>= 5 s` 及阶段切换）持久化跨次累计墙钟，因中断、失败或硬杀后续跑完成时 `stats.wall_seconds` 计入此前各次活跃耗时之和，已完成描述的纯缓存复跑仍沿用首次完成墙钟。
 - **人物跨时期人生阶段与正文跨年跳跃确定性切分**：对 `person` 实体，在保留显式状态事件切分的基础上，程序零模型请求解析已核验 `age` 事实序列并映射到五级视觉人生阶段桶（`child` 幼童期 / `teen` 少年期 / `young_adult` 青年期 / `middle` 中年期 / `senior` 老年期），经倒叙与相对比较剔除、显式易容剔除、跨桶年龄差与全局后缀单调不回退、既有切点去重与主导长断档切界对齐后生成年龄序列切点（`trigger_source="life_stage_age_sequence"`）；同时对相邻跨章保留事实检索正文段首或同自然段内显式 `>= 5` 年正向岁月流逝旁白（排除对白引号、倒叙追述、未来假设与帝王纪年）生成跨年跳跃切点（`trigger_source="narrative_time_jump"`，附加 `jump_years`）。两类切点均仅写入对应 `stages[].trigger_events`（保留逐字原文 `quote` 与 `[start, end)`），不改写 `state_events`。
 - **只读跨马甲同人待审提示（`persona_alias_hints`）**：导出顶层附带纯确定性生成的跨马甲疑似同人待审提示列表（每书上限 `8` 条，融合 C2 冲突拦截对、原文同句显式本名／化名／表字揭示与互补章域共享专名器物／罕见标志特征，并内置亲属／师徒／敌对否决守卫），每项附逐字原文证据与 `suggested_cli` 合并命令；绝不自动合并不相容约束，也不改写 `result.json` 与 `result_revision`。
 - **`--rebind <describe_id>`（更正后零模型请求描述重聚）**：对已完成的 `describe_id`，在执行 `correct`（`merge` / `split-surface` / `assign` / `not-entity`）更新 `result_revision` 后，可传 `--rebind <describe_id>` 按最新名册投影重聚既有描述事实与事件并重新执行阶段切分、恒定底色继承、时间序场景造型快照与跨马甲提示（已合体马甲自动消隐）；该模式**零模型请求、无需 API 凭证或 `--config`**，且绝不改写 SQLite 既有描述原表（`correct revoke` 后再次导出逐字节复原）。成功时 stdout 输出单行 JSON（附加 `result_revision`、`rebound: true` 与 `rebind_summary`）；发生有效更正重绑时导出文档顶层附加 `result_revision`、`rebound_from_describe_id` 与 `rebind_summary`；无新更正时保持原样导出。

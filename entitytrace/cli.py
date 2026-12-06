@@ -9,6 +9,7 @@ from pathlib import Path
 from .config import OPENAI_DEFAULT_CONCURRENCY, load_services, read_env, resolve_decision_mode
 from .corrections import apply_correction
 from .describe import empty_rebind_summary, export_describe_run, run_describe
+from .interrupt import DEFAULT_GRACE_SECONDS, STOP_CONTROLLER, install_signal_handlers, validate_grace_seconds
 from .pipeline import (
     EXIT_CODE_BY_CATEGORY,
     PROTOCOL,
@@ -16,6 +17,7 @@ from .pipeline import (
     export_run,
     run_pipeline,
 )
+from .progress import query_describe_stages, query_progress
 from .query import (
     DEFAULT_CONTEXT,
     DEFAULT_LIMIT,
@@ -30,8 +32,8 @@ from .query import (
 from .storage import Store
 from .text import address, validate_span
 
-KNOWN_COMMANDS = frozenset({"run", "status", "entities", "entity", "review", "quote", "rank", "export", "correct", "describe"})
-DEFAULT_JSON_COMMANDS = frozenset({"status", "entities", "entity", "review", "rank", "correct", "describe"})
+KNOWN_COMMANDS = frozenset({"run", "status", "progress", "entities", "entity", "review", "quote", "rank", "export", "correct", "describe"})
+DEFAULT_JSON_COMMANDS = frozenset({"status", "progress", "entities", "entity", "review", "rank", "correct", "describe"})
 
 
 class _CliHelpExit(Exception):
@@ -144,6 +146,8 @@ def _build_parser() -> _CliParser:
                      help="本次调用最大新网络请求预算，默认不限；超限保留断点并以退出码 2 停止")
     run.add_argument("--max-seconds", type=float, default=None,
                      help="本次调用最大运行秒数预算，默认不限；超限保留断点并以退出码 2 停止")
+    run.add_argument("--grace-seconds", type=float, default=DEFAULT_GRACE_SECONDS,
+                     help="收到中断信号后等待在途请求收尾的最大秒数（0—120，默认 20）")
     run.add_argument("--json", action="store_true", help="将进度写往 stderr，并在 stdout 输出单行机器可读 JSON 回执")
 
     status = subs.add_parser("status", help="只读查询运行阶段状态、错误、计数与产物路径（默认 JSON，不调用模型）")
@@ -151,6 +155,11 @@ def _build_parser() -> _CliParser:
     status.add_argument("--db", type=Path, default=Path("data/entitytrace.sqlite3"))
     status.add_argument("--output", type=Path, default=Path("outputs"))
     status.add_argument("--json", action="store_true", help="输出单行 JSON（默认已启用）")
+
+    progress = subs.add_parser("progress", help="严格只读查询运行或描述的断点进度、活跃度与累计耗时（默认 JSON，不调用模型、不写库）")
+    progress.add_argument("target_id", help="运行编号 run_id 或描述编号 describe_id")
+    progress.add_argument("--db", type=Path, default=Path("data/entitytrace.sqlite3"))
+    progress.add_argument("--json", action="store_true", help="输出单行 JSON（默认已启用）")
 
     entities = subs.add_parser("entities", help="只读分页查询实体名册，支持按粗类、最少提及数或精确称呼筛选（默认 JSON）")
     entities.add_argument("run_id")
@@ -208,6 +217,8 @@ def _build_parser() -> _CliParser:
                           help="本次调用最大新网络请求预算，默认不限；超限保留断点并以退出码 2 停止")
     describe.add_argument("--max-seconds", type=float, default=None,
                           help="本次调用最大运行秒数预算，默认不限；超限保留断点并以退出码 2 停止")
+    describe.add_argument("--grace-seconds", type=float, default=DEFAULT_GRACE_SECONDS,
+                          help="收到中断信号后等待在途请求收尾的最大秒数（0—120，默认 20）")
     describe.add_argument("--entities-per-request", type=int, default=4,
                           help="每请求最多包含多少个块内实体，默认 4（传 0 表示整块一组）")
     describe.add_argument("--verify", type=int, default=1,
@@ -268,20 +279,39 @@ def _build_parser() -> _CliParser:
     return parser
 
 
+def _finish_main(exit_code: int, is_process_entry: bool) -> int:
+    if is_process_entry and STOP_CONTROLLER.abandoned_inflight() > 0:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(exit_code)
+    return exit_code
+
+
 def main(argv=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
+    is_process_entry = argv is None
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     cmd_name, known_run_id, json_mode = _detect_invocation_context(raw_argv)
     parser = _build_parser()
+    parsed_args = None
     try:
         args = parser.parse_args(raw_argv)
+        parsed_args = args
         cmd_name = args.command
         known_run_id = getattr(args, "run_id", None)
         json_mode = bool(getattr(args, "json", False)) or (cmd_name in DEFAULT_JSON_COMMANDS)
 
+        if args.command == "progress":
+            _emit_json_line(query_progress(args.db, args.target_id))
+            return _finish_main(0, is_process_entry)
+
         if args.command == "run":
+            grace_seconds = validate_grace_seconds(args.grace_seconds)
             log_stream = sys.stderr if args.json else sys.stdout
             receipt: dict = {}
             discovery_concurrency = args.discovery_concurrency
@@ -292,34 +322,35 @@ def main(argv=None) -> int:
                     or os.environ.get("GENERATOR_PROVIDER", local_env.get("GENERATOR_PROVIDER", "deepseek"))
                 ).strip()
                 discovery_concurrency = OPENAI_DEFAULT_CONCURRENCY if provider == "openai" else 6
-            _, _, complete = run_pipeline(
-                args.input,
-                args.db,
-                args.output,
-                args.config,
-                discovery_concurrency,
-                args.decision_concurrency,
-                args.task_chars,
-                args.encoding,
-                args.stop_after,
-                log=lambda message: print(message, file=log_stream, flush=True),
-                identity_rounds=args.identity_rounds,
-                group_candidates=args.group_candidates,
-                max_requests=args.max_requests,
-                max_seconds=args.max_seconds,
-                identity_algorithm=args.identity_algorithm,
-                generator=args.generator,
-                decision_mode=args.decision,
-                receipt_out=receipt,
-            )
+            with install_signal_handlers(grace_seconds):
+                _, _, complete = run_pipeline(
+                    args.input,
+                    args.db,
+                    args.output,
+                    args.config,
+                    discovery_concurrency,
+                    args.decision_concurrency,
+                    args.task_chars,
+                    args.encoding,
+                    args.stop_after,
+                    log=lambda message: print(message, file=log_stream, flush=True),
+                    identity_rounds=args.identity_rounds,
+                    group_candidates=args.group_candidates,
+                    max_requests=args.max_requests,
+                    max_seconds=args.max_seconds,
+                    identity_algorithm=args.identity_algorithm,
+                    generator=args.generator,
+                    decision_mode=args.decision,
+                    receipt_out=receipt,
+                )
             if args.json:
                 _emit_json_line(receipt)
             if complete:
-                return 0
+                return _finish_main(0, is_process_entry)
             err_obj = receipt.get("error")
             if isinstance(err_obj, dict):
-                return EXIT_CODE_BY_CATEGORY.get(err_obj.get("category", "model_output"), 2)
-            return 2
+                return _finish_main(EXIT_CODE_BY_CATEGORY.get(err_obj.get("category", "model_output"), 2), is_process_entry)
+            return _finish_main(2, is_process_entry)
 
         db_path = getattr(args, "db", Path("data/entitytrace.sqlite3"))
         if not db_path.exists() or not db_path.is_file():
@@ -435,32 +466,34 @@ def main(argv=None) -> int:
                         "out": str(args.out.resolve()) if args.out is not None else None,
                     })
                 else:
+                    grace_seconds = validate_grace_seconds(args.grace_seconds)
                     resolved_decision_mode = resolve_decision_mode(args.decision, read_env(args.config))
                     services = load_services(
                         args.config,
                         generator=args.generator,
                         decision_mode=resolved_decision_mode,
                     )
-                    result = run_describe(
-                        store,
-                        args.run_id,
-                        services=services,
-                        top_k=args.top_k,
-                        kinds=args.kinds,
-                        topk_file=args.topk_file,
-                        concurrency=args.concurrency,
-                        out=args.out,
-                        views=args.views,
-                        max_requests=args.max_requests,
-                        max_seconds=args.max_seconds,
-                        entities_per_request=args.entities_per_request,
-                        verify=args.verify,
-                        from_chapter=args.from_chapter,
-                        to_chapter=args.to_chapter,
-                        decision_concurrency=args.decision_concurrency,
-                        decision_mode=resolved_decision_mode,
-                        persistence=args.persistence,
-                    )
+                    with install_signal_handlers(grace_seconds):
+                        result = run_describe(
+                            store,
+                            args.run_id,
+                            services=services,
+                            top_k=args.top_k,
+                            kinds=args.kinds,
+                            topk_file=args.topk_file,
+                            concurrency=args.concurrency,
+                            out=args.out,
+                            views=args.views,
+                            max_requests=args.max_requests,
+                            max_seconds=args.max_seconds,
+                            entities_per_request=args.entities_per_request,
+                            verify=args.verify,
+                            from_chapter=args.from_chapter,
+                            to_chapter=args.to_chapter,
+                            decision_concurrency=args.decision_concurrency,
+                            decision_mode=resolved_decision_mode,
+                            persistence=args.persistence,
+                        )
                     _emit_json_line({
                         "ok": True,
                         "describe_id": result["describe_id"],
@@ -514,9 +547,9 @@ def main(argv=None) -> int:
                     print(validate_span(source["text"], address(source["id"], args.start, args.end), source["id"]))
         finally:
             store.close()
-        return 0
+        return _finish_main(0, is_process_entry)
     except _CliHelpExit:
-        return 0
+        return _finish_main(0, is_process_entry)
     except Exception as exc:
         err = classify_exception(exc)
         et_run_id = getattr(exc, "et_run_id", None) or known_run_id
@@ -527,6 +560,30 @@ def main(argv=None) -> int:
         if json_mode:
             if cmd_name == "run" and getattr(exc, "et_run_id", None) is None:
                 _emit_json_line(_build_failed_run_receipt(err))
+            elif cmd_name == "progress":
+                _emit_json_line({
+                    "protocol": PROTOCOL,
+                    "command": "progress",
+                    "error": err,
+                })
+            elif cmd_name == "describe" and err["category"] == "interrupted":
+                et_desc_id = getattr(exc, "et_describe_id", None)
+                abandoned_n = int(getattr(exc, "abandoned_inflight", STOP_CONTROLLER.abandoned_inflight()))
+                db_path_arg = getattr(parsed_args, "db", Path("data/entitytrace.sqlite3")) if parsed_args is not None else Path("data/entitytrace.sqlite3")
+                resume_stages = query_describe_stages(db_path_arg, et_desc_id) if (et_desc_id and db_path_arg.is_file()) else []
+                _emit_json_line({
+                    "protocol": PROTOCOL,
+                    "command": "describe",
+                    "run_id": et_run_id,
+                    "describe_id": et_desc_id,
+                    "error": err,
+                    "resume": {
+                        "resumable": True,
+                        "progress_command": f"entitytrace progress {et_desc_id} --db {db_path_arg}" if et_desc_id else None,
+                        "abandoned_inflight": abandoned_n,
+                        "stages": resume_stages,
+                    },
+                })
             else:
                 _emit_json_line({
                     "protocol": PROTOCOL,
@@ -535,4 +592,4 @@ def main(argv=None) -> int:
                     "error": err,
                 })
         print("执行失败：" + err["message"], file=sys.stderr)
-        return exit_code
+        return _finish_main(exit_code, is_process_entry)

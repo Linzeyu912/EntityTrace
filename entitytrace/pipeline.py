@@ -17,7 +17,9 @@ from .config import (
 from .corrections import CorrectionConflictError, partition_active_corrections, replay_user_corrections
 from .discovery import discover
 from .identity import group_entities
+from .interrupt import STOP_CONTROLLER
 from .propagation import resolve_redundant_grounding_reviews
+from .progress import build_run_stages_from_conn
 from .resolution import VERSION as RESOLUTION_VERSION, annotate_groups, resolve_groups
 from .roster import (
     DIRECT_VERSION as ROSTER_DIRECT_VERSION,
@@ -25,21 +27,22 @@ from .roster import (
     build_incomplete_roster_output,
     resolve_roster,
 )
-from .models import BudgetError, ModelError, Models, RequestBudget
+from .models import BudgetError, ModelError, Models, RequestBudget, RunInterrupted
 from .storage import Store
 from .text import import_text, validate_span
 from .util import digest, dumps, implementation_hash, utc_now, write_bytes, write_json
 
 PROTOCOL = "entitytrace.v1"
 ALLOWED_ERROR_CATEGORIES = frozenset({
-    "input", "config", "quota", "network", "model_output", "budget", "conflict", "local",
+    "input", "config", "quota", "network", "model_output", "budget", "conflict", "local", "interrupted",
 })
-RETRYABLE_CATEGORIES = frozenset({"network", "budget", "model_output"})
+RETRYABLE_CATEGORIES = frozenset({"network", "budget", "model_output", "interrupted"})
 EXIT_CODE_BY_CATEGORY = {
     "network": 2,
     "budget": 2,
     "model_output": 2,
     "quota": 2,
+    "interrupted": 2,
     "input": 1,
     "config": 1,
     "conflict": 1,
@@ -80,6 +83,8 @@ def classify_exception(exc: BaseException) -> dict:
     if tagged in ALLOWED_ERROR_CATEGORIES:
         msg = str(exc) if str(exc) else f"{tagged} 错误：{type(exc).__name__}"
         return make_error_dict(tagged, msg)
+    if isinstance(exc, RunInterrupted) or (isinstance(exc, BudgetError) and exc.category == "interrupted"):
+        return make_error_dict("interrupted", str(exc) or "收到中断信号，已停止派发新任务并保留断点")
     if isinstance(exc, BudgetError):
         cat = "network" if (exc.category == "network" or exc.stop_reason == "network_outage") else "budget"
         return make_error_dict(cat, str(exc))
@@ -586,6 +591,12 @@ def run_pipeline(input_path: Path, db_path: Path, output_root: Path, config_path
         log(f"运行编号：{run_id}\n原文：{source['metadata']['code_points']} 个码点；开始处理 {input_path.name}")
         state = store.run(run_id)["state"]
         for name in ("chapters", "discovery", "identity"):
+            if STOP_CONTROLLER.stop_requested():
+                abandoned = STOP_CONTROLLER.abandoned_inflight()
+                raise RunInterrupted(
+                    f"收到中断信号，已停止派发新任务并保留断点（放弃在途请求 {abandoned} 个）",
+                    abandoned_inflight=abandoned,
+                )
             tick = time.monotonic()
             reused = state.get(name, {}).get("complete", False)
             if reused:
@@ -624,8 +635,17 @@ def run_pipeline(input_path: Path, db_path: Path, output_root: Path, config_path
     if run_id is None:
         store.close()
         raise ValueError("尚未建立运行")
-    if budget.stop_reason == "network_outage" or (isinstance(caught_exc, BudgetError) and caught_exc.category == "network"):
+    if isinstance(caught_exc, RunInterrupted) or (isinstance(caught_exc, BudgetError) and caught_exc.category == "interrupted"):
+        abandoned = int(getattr(caught_exc, "abandoned_inflight", STOP_CONTROLLER.abandoned_inflight()))
         error: dict | None = {
+            "category": "interrupted",
+            "stop_reason": "interrupted",
+            "message": str(caught_exc) or "收到中断信号，已停止派发新任务并保留断点",
+            "retryable": True,
+            "abandoned_inflight": abandoned,
+        }
+    elif budget.stop_reason == "network_outage" or (isinstance(caught_exc, BudgetError) and caught_exc.category == "network"):
+        error = {
             "category": "network",
             "stop_reason": "network_outage",
             "message": f"连续网络失败停止（network_outage）：连续 {budget.consecutive_network_failures} 次传输失败；保留未完成断点以便恢复",
@@ -669,7 +689,12 @@ def run_pipeline(input_path: Path, db_path: Path, output_root: Path, config_path
         manifest["invocations"] = store.records(run_id, "invocation")
         write_json(output / "manifest.json", manifest)
         state = store.run(run_id)["state"]
-        complete = budget.stop_reason is None and all(state.get(name, {}).get("complete", False) for name in ("chapters", "discovery", "identity"))
+        is_interrupted = isinstance(error, dict) and error.get("category") == "interrupted"
+        complete = (
+            not is_interrupted
+            and budget.stop_reason is None
+            and all(state.get(name, {}).get("complete", False) for name in ("chapters", "discovery", "identity"))
+        )
         if receipt_out is not None:
             resolved_out = output.resolve()
             stages_receipt = {
@@ -733,6 +758,20 @@ def run_pipeline(input_path: Path, db_path: Path, output_root: Path, config_path
                 "generator_timeout_seconds": generator_info.get("generator_timeout_seconds"),
                 "discovery_concurrency": generator_info.get("discovery_concurrency"),
             })
+            if isinstance(receipt_error, dict) and receipt_error.get("category") == "interrupted":
+                with store.lock:
+                    raw_run_row = store.db.execute(
+                        "SELECT id, source_id, config, state, created, updated FROM runs WHERE id=?",
+                        (run_id,),
+                    ).fetchone()
+                    resume_stages = build_run_stages_from_conn(store.db, dict(raw_run_row)) if raw_run_row else []
+                abandoned_n = int(error.get("abandoned_inflight", STOP_CONTROLLER.abandoned_inflight())) if isinstance(error, dict) else 0
+                receipt_out["resume"] = {
+                    "resumable": True,
+                    "progress_command": f"entitytrace progress {run_id} --db {db_path}",
+                    "abandoned_inflight": abandoned_n,
+                    "stages": resume_stages,
+                }
         log(f"输出目录：{output.resolve()}\n本次主输出完成用时：{invocation_record['wall_seconds']:.2f} 秒；状态：{'流程完成，查看待审清单' if complete else '未完成，可恢复'}")
         if error:
             msg = f"[{error['category']}] {error['message']}" if isinstance(error, dict) else str(error)

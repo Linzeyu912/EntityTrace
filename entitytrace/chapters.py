@@ -466,9 +466,22 @@ def check_chapter_numbering(source_id: str, adopted: list[dict], text: str = "")
     unnumbered = 0
     last_by_style: dict[str, tuple[int, dict]] = {}
     seen_titles_by_style_num: dict[tuple[str, int], set[str]] = {}
+    prev_numbered_by_idx: dict[int, tuple[str, int, dict] | None] = {}
+    next_numbered_by_idx: dict[int, tuple[str, int, dict] | None] = {}
     next_num_by_idx: dict[int, int | None] = {}
     next_seen_by_style: dict[str, int] = {}
+    last_numbered_any: tuple[str, int, dict] | None = None
+    for idx, head in enumerate(adopted):
+        prev_numbered_by_idx[idx] = last_numbered_any
+        if head["kind"] != "chapter":
+            continue
+        num = parse_chapter_number(head["title"])
+        if num is None:
+            continue
+        last_numbered_any = (_style(head), num, head)
+    next_numbered_any: tuple[str, int, dict] | None = None
     for idx in range(len(adopted) - 1, -1, -1):
+        next_numbered_by_idx[idx] = next_numbered_any
         head = adopted[idx]
         if head["kind"] != "chapter":
             continue
@@ -478,6 +491,7 @@ def check_chapter_numbering(source_id: str, adopted: list[dict], text: str = "")
         style = _style(head)
         next_num_by_idx[idx] = next_seen_by_style.get(style)
         next_seen_by_style[style] = num
+        next_numbered_any = (style, num, head)
 
     for idx, head in enumerate(adopted):
         if head["kind"] != "chapter":
@@ -485,6 +499,26 @@ def check_chapter_numbering(source_id: str, adopted: list[dict], text: str = "")
         num = parse_chapter_number(head["title"])
         if num is None:
             unnumbered += 1
+            if not is_exempt_heading_syntax(head["title"]):
+                prev_info = prev_numbered_by_idx.get(idx)
+                next_info = next_numbered_by_idx.get(idx)
+                if prev_info is not None and next_info is not None:
+                    prev_style, prev_num, prev_head = prev_info
+                    next_style, next_num, next_head = next_info
+                    if prev_style == next_style and next_num == prev_num + 1:
+                        issues.append({
+                            "reason": "无编号章节夹在连续章号之间：疑似正文行误标",
+                            "style": prev_style,
+                            "previous_number": prev_num,
+                            "current_number": next_num,
+                            "range": address(source_id, head["start"], head["end"]),
+                            "evidence": [
+                                address(source_id, prev_head["start"], prev_head["end"]),
+                                address(source_id, head["start"], head["end"]),
+                                address(source_id, next_head["start"], next_head["end"]),
+                            ],
+                            "blocking": False,
+                        })
             continue
         style = _style(head)
         cur_title = head["title"].strip()
@@ -607,6 +641,7 @@ _PAIR_QUOTES = {
 }
 _MID_PUNCT_RE = re.compile(r"[，；,;]")
 _END_SENTENCE_RE = re.compile(r"[。！？!?…][”\"’'）)】」』]*$")
+_DIALOGUE_HEADING_VETO_RE = re.compile(r"^[^：:“”\"「」『』‘’]{1,24}[：:]\s*(?:[“\"「『‘]|…|——)")
 
 
 def is_exempt_heading_syntax(title: str) -> bool:
@@ -616,6 +651,14 @@ def is_exempt_heading_syntax(title: str) -> bool:
     if parse_chapter_number(s) is not None:
         return True
     return bool(_EXEMPT_PREFIX_RE.match(s) or _SPEC_EXTRA_RE.match(s))
+
+
+def veto_dialogue_heading(title: str) -> bool:
+    """标注后确定性否决“说话人：引号/省略号/破折号”对话行；豁免标题语法不受影响。"""
+    s = title.strip()
+    if not s or is_exempt_heading_syntax(s):
+        return False
+    return bool(_DIALOGUE_HEADING_VETO_RE.match(s))
 
 
 def classify_non_heading(title: str) -> str | None:
@@ -655,15 +698,32 @@ def detect_chapters(store, models, source: dict, run_id: str, log, concurrency: 
         batch_results[idx] = labeled_batch
         log(f"章节候选标注 {len(batch_results)}/{len(batches)}，本批标出 {len(labeled_batch)} 条")
     labeled = [item for i in sorted(batch_results) for item in batch_results[i]]
-    labeled_chapter_ids = {item["id"] for item in labeled if item.get("kind") == "chapter"}
-    adopted_raw, dropped_raw = filter_headings_with_body(text, labeled)
-    gap_fills = _fill_chapter_gaps(adopted_raw, raw_candidates, labeled_chapter_ids)
-    merged_labeled = labeled
+    vetoed_ids: set[str] = set()
+    vetoed_items: list[dict] = []
+    kept_after_veto: list[dict] = []
+    for item in labeled:
+        if item.get("kind") == "chapter" and veto_dialogue_heading(item["title"]):
+            vetoed_ids.add(item["id"])
+            vetoed_items.append(item)
+        else:
+            kept_after_veto.append(item)
+    labeled_chapter_ids = {item["id"] for item in kept_after_veto if item.get("kind") == "chapter"}
+    adopted_raw, dropped_raw = filter_headings_with_body(text, kept_after_veto)
+    gap_fills_raw = _fill_chapter_gaps(adopted_raw, raw_candidates, labeled_chapter_ids)
+    gap_fills: list[dict] = []
+    for fill in gap_fills_raw:
+        if fill.get("kind") == "chapter" and veto_dialogue_heading(fill["title"]):
+            if fill["id"] not in vetoed_ids:
+                vetoed_ids.add(fill["id"])
+                vetoed_items.append(fill)
+        else:
+            gap_fills.append(fill)
+    merged_labeled = kept_after_veto
     if gap_fills:
         fill_by_id = {fill["id"]: fill for fill in gap_fills}
         merged: list[dict] = []
         merged_ids: set[str] = set()
-        for item in labeled:
+        for item in kept_after_veto:
             if item["id"] in fill_by_id:
                 merged.append({**item, "kind": "chapter", "gap_filled": True})
             else:
@@ -677,11 +737,16 @@ def detect_chapters(store, models, source: dict, run_id: str, log, concurrency: 
         merged.sort(key=lambda h: h["start"])
         merged_labeled = merged
         adopted_raw, dropped_raw = filter_headings_with_body(text, merged_labeled)
+    decision_items_by_id = {item["id"]: item for item in merged_labeled}
+    for item in vetoed_items:
+        decision_items_by_id.setdefault(item["id"], item)
     adopted_by_id = {h["id"]: h for h in adopted_raw}
     dropped_reasons = {h["id"]: h.get("drop_reason", "dropped_no_body") for h in dropped_raw}
-    for item in sorted(merged_labeled, key=lambda h: h["start"]):
+    for item in sorted(decision_items_by_id.values(), key=lambda h: h["start"]):
         item_id = item["id"]
-        if item_id in adopted_by_id:
+        if item_id in vetoed_ids:
+            decision_result = "vetoed_dialogue_line"
+        elif item_id in adopted_by_id:
             if item.get("gap_filled"):
                 decision_result = "gap_filled"
             else:
