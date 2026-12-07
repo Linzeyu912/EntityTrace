@@ -258,6 +258,8 @@ def build_describe_stages_from_conn(con: sqlite3.Connection, desc_row: dict[str,
         "verify": {"completed": 0, "failed": 0},
         "event_verify": {"completed": 0, "failed": 0},
         "persistence": {"completed": 0, "failed": 0},
+        "entity_scope": {"completed": 0, "failed": 0},
+        "attr_audit": {"completed": 0, "failed": 0},
     }
     if _table_exists(con, "describe_tasks"):
         for row in con.execute(
@@ -269,6 +271,10 @@ def build_describe_stages_from_conn(con: sqlite3.Connection, desc_row: dict[str,
             res_obj = _safe_json_loads(row["result"], {})
             if tid.startswith("persistence-"):
                 bucket = "persistence"
+            elif tid.startswith("entity_scope-"):
+                bucket = "entity_scope"
+            elif tid.startswith("attr_audit-"):
+                bucket = "attr_audit"
             elif isinstance(res_obj, dict) and res_obj.get("stage") in ("describe-verify", "describe-verify-decision"):
                 bucket = "verify"
             elif isinstance(res_obj, dict) and res_obj.get("stage") in ("describe-event-verify", "describe-event-verify-decision"):
@@ -283,12 +289,16 @@ def build_describe_stages_from_conn(con: sqlite3.Connection, desc_row: dict[str,
     verify_val = config.get("verify", state.get("verify", 0))
     verify_enabled = isinstance(verify_val, int) and not isinstance(verify_val, bool) and verify_val in (1, 3)
     persistence_enabled = bool(config.get("persistence"))
+    entity_scope_enabled = bool(config.get("entity_scope") or config.get("entity_scope_prompt_version"))
+    attr_audit_enabled = bool(config.get("attr_audit") or config.get("attr_audit_prompt_version"))
 
     stage_specs = [
         ("d1", True, "d1_total"),
         ("verify", verify_enabled, "verify_total"),
         ("event_verify", verify_enabled, "event_verify_total"),
         ("persistence", persistence_enabled, "persistence_total"),
+        ("entity_scope", entity_scope_enabled, "entity_scope_total"),
+        ("attr_audit", attr_audit_enabled, "attr_audit_total"),
     ]
     stages: list[dict[str, Any]] = []
     for name, enabled, total_key in stage_specs:

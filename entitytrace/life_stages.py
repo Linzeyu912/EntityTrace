@@ -139,6 +139,28 @@ _PRESENT_ANCHOR_ZH_RE = re.compile(
     r"(?:如今|今年|现在|目今|此时|已经|已满|正值|眼下|目前)"
 )
 
+_FLASHBACK_COMPARATIVE_ZH_RE = re.compile(
+    r"(?:同样的?|一样的?)[一二两三四五六七八九十\d]+(?:来|多|余|几)?岁"
+)
+
+_STRONG_CTX_FLASHBACK_ZH_RE = re.compile(
+    r"(?:当年|昔年|昔日|幼时|幼年|小时候|童年时|多年前|曾经)"
+)
+
+_STRONG_CTX_FLASHBACK_EN_RE = re.compile(
+    r"\b(?:years?\s+ago|back\s+when|in\s+(?:his|her|their|my)\s+(?:childhood|youth)|remembered\s+when)\b",
+    re.IGNORECASE,
+)
+
+# L1b 中间章实体相关性守卫：过滤泛化单字/代词与纯通用称谓
+_GENERIC_ALIAS_STOP = frozenset({
+    "人", "他", "她", "它", "我", "你", "您", "那人", "此人", "这人",
+    "少年", "少女", "小孩", "孩童", "孩子", "老人", "老者", "老汉", "女子", "男子",
+    "大汉", "汉子", "道人", "和尚", "先生", "师兄", "师弟", "弟子", "老师", "医生",
+    "指挥", "主指挥", "单兵", "少爷", "小姐", "夫人", "姑娘", "前辈", "道友",
+    "man", "woman", "boy", "girl", "old man", "the lady", "madam", "father", "mother",
+})
+
 # ---------------------------------------------------------------------------
 # 守卫 2：显式易容伪装剔除（严禁泛杀“看起来”“模样”“样子”）
 # ---------------------------------------------------------------------------
@@ -542,6 +564,11 @@ def _parse_numeric_text(text: str, *, strict_unit: bool) -> AgeSignal | None | o
         val_int = _zh_to_int(num_tok)
         if val_int is None:
             continue
+        # L1d：连词“一来”绝不是 1 岁；后缀“来”仅对整十数或紧邻“岁/周岁/虚岁”且非“一来”生效
+        if num_tok == "一" and suf1 == "来":
+            continue
+        if suf1 == "来" and (val_int % 10 != 0) and unit not in ("岁", "周岁", "虚岁"):
+            continue
         has_strong_prefix = prefix in ("年近", "将近", "年仅", "年方", "年约", "年及", "年过", "年逾", "虚度", "亡年", "刚满", "刚过", "不到", "不满", "不超过", "不足", "未满")
         has_unit = bool(unit)
         if strict_unit and not (has_unit or prefix in ("年近", "年仅", "年方", "年约", "年及", "年过", "年逾", "虚度", "亡年")):
@@ -693,6 +720,58 @@ def _parse_qualitative_text(text: str) -> AgeSignal | None:
     return None
 
 
+def _extract_same_sentence(cb_para: str, quo: str, ca_para: str) -> str:
+    left = re.split(r"[。！？\n]", cb_para)[-1] if cb_para else ""
+    right = re.split(r"[。！？\n]", ca_para)[0] if ca_para else ""
+    return f"{left}{quo}{right}"
+
+
+def _expanded_age_context(
+    text: str,
+    s: int,
+    e: int,
+    ch_bounds: tuple[int, int] | None,
+) -> tuple[str, str]:
+    """构建同自然段 + 紧邻前段尾 160 码点 + 紧邻后段首 120 码点上下文（不跨章界）。"""
+    text_len = len(text)
+    lo_bound = ch_bounds[0] if ch_bounds is not None else 0
+    hi_bound = ch_bounds[1] if ch_bounds is not None else text_len
+
+    p_lo = text.rfind("\n", lo_bound, s)
+    p_lo = lo_bound if p_lo < 0 else p_lo + 1
+    p_hi = text.find("\n", e, hi_bound)
+    p_hi = hi_bound if p_hi < 0 else p_hi
+
+    cur_before = text[p_lo:s]
+    cur_after = text[e:p_hi]
+
+    prev_para_tail = ""
+    cursor = p_lo - 1
+    while cursor >= lo_bound:
+        nl = text.rfind("\n", lo_bound, cursor)
+        seg_lo = lo_bound if nl < 0 else nl + 1
+        seg = text[seg_lo:cursor].strip()
+        if seg:
+            prev_para_tail = seg[-160:]
+            break
+        cursor = nl - 1 if nl >= 0 else lo_bound - 1
+
+    next_para_head = ""
+    cursor_r = p_hi + 1
+    while cursor_r < hi_bound:
+        nl = text.find("\n", cursor_r, hi_bound)
+        seg_hi = hi_bound if nl < 0 else nl
+        seg = text[cursor_r:seg_hi].strip()
+        if seg:
+            next_para_head = seg[:120]
+            break
+        cursor_r = seg_hi + 1
+
+    cb = f"{prev_para_tail}\n{cur_before}" if prev_para_tail else cur_before
+    ca = f"{cur_after}\n{next_para_head}" if next_para_head else cur_after
+    return cb, ca
+
+
 def parse_age_signal(
     value: str,
     quote: str,
@@ -710,7 +789,7 @@ def parse_age_signal(
     if _RELATIVE_OR_DURATION_RE.search(val) or _RELATIVE_OR_DURATION_RE.search(quo):
         return None
 
-    # 守卫 1b：倒叙回忆与追述往事
+    # 守卫 1b：倒叙回忆与追述往事（L1c 强化对比回顾与相邻段强回忆上下文）
     if val and (_FLASHBACK_VALUE_END_RE.search(val) or _FLASHBACK_VALUE_RE.search(val)):
         return None
     if quo:
@@ -718,15 +797,33 @@ def parse_age_signal(
             return None
         if _FLASHBACK_QUOTE_ZH_RE.search(quo) and not _PRESENT_ANCHOR_ZH_RE.search(quo):
             return None
+        if _FLASHBACK_COMPARATIVE_ZH_RE.search(quo):
+            return None
+
+    cb_norm = (context_before or "").replace("\r", "")
+    ca_norm = (context_after or "").replace("\r", "")
+    cb_para_full = cb_norm.split("\n")[-1] if cb_norm else ""
+    ca_para_full = ca_norm.split("\n")[0] if ca_norm else ""
+    cb_para = cb_para_full[-80:]
+    ca_para = ca_para_full[:80]
+
+    if cb_norm or ca_norm:
+        same_sent = _extract_same_sentence(cb_para_full, quo, ca_para_full)
+        has_present_anchor = bool(
+            _PRESENT_ANCHOR_ZH_RE.search(quo)
+            or _PRESENT_ANCHOR_ZH_RE.search(same_sent)
+        )
+        if not has_present_anchor:
+            ctx_blob = f"{cb_norm}\n{quo}\n{ca_norm}"
+            if _STRONG_CTX_FLASHBACK_ZH_RE.search(ctx_blob) or _STRONG_CTX_FLASHBACK_EN_RE.search(ctx_blob):
+                return None
 
     # 守卫 2：显式易容伪装（value / quote / 同自然段 ±80 码点上下文）
-    cb_para = (context_before or "").replace("\r", "").split("\n")[-1][-80:]
-    ca_para = (context_after or "").replace("\r", "").split("\n")[0][:80]
     for piece in (val, quo, cb_para, ca_para):
         if piece and _DISGUISE_RE.search(piece):
             return None
 
-    # 数值优先解析：先 value，仅当 value 无数值信息时回退 quote
+    # 数值优先解析：先 value
     if val:
         res = _parse_numeric_text(val, strict_unit=False)
         if res is _SUPERNATURAL:
@@ -734,18 +831,26 @@ def parse_age_signal(
         if isinstance(res, AgeSignal):
             return res
 
+    # L1d：若 val 无数值但已命中具体非模糊定性桶（如“年纪高大”），先记录；
+    # 仅当 quote 解析出与该定性桶兼容的精确数值（如“中年男子”+“四十来岁”）时采纳更精确数值，
+    # 否则直接返回定性桶，防止 quote 中无关数字跨桶污染。
+    q_val = _parse_qualitative_text(val) if val else None
+
+    # 回退 quote 数值
     if quo:
         res_q = _parse_numeric_text(quo, strict_unit=True)
         if res_q is _SUPERNATURAL:
             return None
         if isinstance(res_q, AgeSignal):
+            if q_val is not None and not q_val.is_vague:
+                if res_q.bucket_low <= q_val.bucket_high and res_q.bucket_high >= q_val.bucket_low:
+                    return res_q
+                return q_val
             return res_q
 
-    # 定性词回退：先 value，再 quote（具体 5 级桶优先于泛青年词）
-    if val:
-        q_val = _parse_qualitative_text(val)
-        if q_val is not None:
-            return q_val
+    # 定性词回退（含模糊青年词）
+    if q_val is not None:
+        return q_val
     if quo:
         q_quo = _parse_qualitative_text(quo)
         if q_quo is not None:
@@ -843,13 +948,19 @@ def infer_life_stage_cuts(
     if len(age_facts) < 2:
         return []
 
+    ch_by_id = {str(ch["id"]): ch for ch in chapters}
     text_len = len(text) if isinstance(text, str) else 0
     parsed: list[tuple[dict, AgeSignal]] = []
     for fact in age_facts:
         s, e = int(fact["start"]), int(fact["end"])
+        ch_bounds = None
+        ch_obj = ch_by_id.get(str(fact.get("chapter_id")))
+        if ch_obj is not None:
+            ch_lo = int(ch_obj.get("body_start") if ch_obj.get("body_start") is not None else ch_obj["start"])
+            ch_hi = min(text_len, int(ch_obj["end"]))
+            ch_bounds = (ch_lo, ch_hi)
         if isinstance(text, str) and text:
-            cb = text[max(0, s - 80):s].split("\n")[-1]
-            ca = text[e:min(text_len, e + 80)].split("\n")[0]
+            cb, ca = _expanded_age_context(text, s, e, ch_bounds)
         else:
             cb, ca = "", ""
         sig = parse_age_signal(
@@ -1003,7 +1114,7 @@ _TIME_JUMP_ZH_PAT_1 = re.compile(
 _TIME_JUMP_ZH_PAT_2 = re.compile(
     rf"(?:^|[，、；：\s\u3000])"
     rf"({_ZH_YEARS_NUM_PAT})(余|多|几|来|许)?(?:年|载)"
-    rf"(?:之后|以后|后|过去了|一晃而过|转瞬即逝|光阴一晃)"
+    rf"(?:之后|以后|后|过去了|过去|一晃而过|转瞬即逝|光阴一晃)"
 )
 
 _EN_YEAR_WORDS = (
@@ -1145,13 +1256,88 @@ def _find_valid_time_jump_in_window(
     return None
 
 
+def _clean_core_names(entity_name: str, entity_names: list[str] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    raw_list = [entity_name] + list(entity_names or [])
+    for nm in raw_list:
+        s = (nm or "").strip()
+        if not s or s.lower() in _GENERIC_ALIAS_STOP:
+            continue
+        if len(s) < 2 and s != entity_name:
+            continue
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _first_nonempty_paragraph_bounds(text: str, ch_body: int, ch_end: int) -> tuple[int, int]:
+    pos = ch_body
+    while pos < ch_end:
+        nl = text.find("\n", pos, ch_end)
+        hi = ch_end if nl < 0 else nl
+        if text[pos:hi].strip():
+            return pos, hi
+        pos = hi + 1
+    return ch_body, ch_end
+
+
+def _intermediate_jump_relevant(
+    text: str,
+    abs_s: int,
+    abs_e: int,
+    ch_obj: dict,
+    core_names: list[str],
+    entity_mention_chapters: set[str] | None,
+    other_person_names: list[str] | None,
+) -> bool:
+    """L1b 中间章实体相关性硬守卫：
+    ① 命中跨年旁白所在自然段或该中间章章首 400 码点内显式出现该人物核心称呼；或
+    ② 该人物在该中间章有提及，且跨年旁白位于章首首段且该首段不被其他人物核心名独占。
+    """
+    ch_body = int(ch_obj.get("body_start") if ch_obj.get("body_start") is not None else ch_obj["start"])
+    ch_end = min(len(text), int(ch_obj["end"]))
+    head_txt = text[ch_body:min(ch_end, ch_body + 400)]
+
+    p_lo = text.rfind("\n", ch_body, abs_s)
+    p_lo = ch_body if p_lo < 0 else p_lo + 1
+    p_hi = text.find("\n", abs_e, ch_end)
+    p_hi = ch_end if p_hi < 0 else p_hi
+    para_txt = text[p_lo:p_hi]
+
+    if core_names:
+        for nm in core_names:
+            if nm in para_txt or nm in head_txt:
+                return True
+
+    ch_id = str(ch_obj.get("id"))
+    if entity_mention_chapters and ch_id in entity_mention_chapters:
+        fp_lo, fp_hi = _first_nonempty_paragraph_bounds(text, ch_body, ch_end)
+        if fp_lo <= abs_s and abs_e <= fp_hi:
+            other_hit = False
+            if other_person_names:
+                for onm in other_person_names:
+                    if onm and len(onm) >= 2 and onm not in core_names and onm in para_txt:
+                        other_hit = True
+                        break
+            if not other_hit:
+                return True
+    return False
+
+
 def detect_narrative_time_jumps(
     kept_facts: list[dict],
     existing_splits: list[dict],
     chapters: list[dict],
     text: str | None,
+    *,
+    entity_name: str = "",
+    entity_names: list[str] | None = None,
+    entity_mention_chapters: set[str] | None = None,
+    other_person_names: list[str] | None = None,
 ) -> list[dict]:
-    """检索人物相邻跨章保留事实之间的正文显式 >= 5.0 年正向岁月流逝旁白切点。"""
+    """检索人物相邻跨章保留事实之间的正文显式 >= 5.0 年正向岁月流逝旁白切点（含中间章章首扫描）。"""
     if not isinstance(text, str) or not text or len(kept_facts) < 2:
         return []
     ordered_facts = sorted(
@@ -1162,7 +1348,9 @@ def detect_narrative_time_jumps(
         return []
     body_seq = _build_body_seq(chapters)
     ch_by_id = {str(ch["id"]): ch for ch in chapters}
+    ch_by_seq = {seq: ch_by_id[cid] for cid, seq in body_seq.items() if cid in ch_by_id}
     text_len = len(text)
+    core_names = _clean_core_names(entity_name, entity_names)
 
     cuts: list[dict] = []
     all_known_splits = list(existing_splits)
@@ -1193,6 +1381,7 @@ def detect_narrative_time_jumps(
 
         ch_obj = ch_by_id.get(str(c2_id)) if c2_id is not None else None
         hit = None
+        hit_chapter_id = cur_f.get("chapter_id")
 
         # 窗口 1：cur_f 所在章节正文段首前 400 码点
         if ch_obj is not None:
@@ -1221,6 +1410,36 @@ def detect_narrative_time_jumps(
             if w_lo < w_hi:
                 hit = _find_valid_time_jump_in_window(text, w_lo, w_hi, p_lo, p_hi)
 
+        # 窗口 3（L1b）：按章序扫描中间章 c in (c1, c2) 章首 400 码点（限定 c2 - c1 <= 8）+ 实体相关性硬守卫
+        if hit is None and c1 is not None and c2 is not None and 1 < (c2 - c1) <= 8:
+            for c_mid in range(c1 + 1, c2):
+                mid_ch = ch_by_seq.get(c_mid)
+                if mid_ch is None:
+                    continue
+                m_body = int(
+                    mid_ch.get("body_start") if mid_ch.get("body_start") is not None else mid_ch["start"]
+                )
+                m_end = min(text_len, int(mid_ch["end"]))
+                m_head_hi = min(m_end, m_body + 400)
+                if m_body >= m_head_hi:
+                    continue
+                cand = _find_valid_time_jump_in_window(text, m_body, m_head_hi, m_body, m_end)
+                if cand is None:
+                    continue
+                abs_s, abs_e, yrs, quote = cand
+                if _intermediate_jump_relevant(
+                    text,
+                    abs_s,
+                    abs_e,
+                    mid_ch,
+                    core_names,
+                    entity_mention_chapters,
+                    other_person_names,
+                ):
+                    hit = cand
+                    hit_chapter_id = mid_ch.get("id")
+                    break
+
         if hit is None:
             continue
 
@@ -1243,7 +1462,7 @@ def detect_narrative_time_jumps(
             "quote": quote,
             "start": int(abs_s),
             "end": int(abs_e),
-            "chapter_id": cur_f.get("chapter_id"),
+            "chapter_id": hit_chapter_id,
             "cut_start": int(cur_f["start"]),
             "cut_chapter_id": cur_f.get("chapter_id"),
             "stage_split": True,

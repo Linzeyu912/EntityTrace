@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import collections
 import json
 import math
 import re
@@ -15,6 +16,16 @@ import threading
 import time
 from pathlib import Path
 
+from .attribution import (
+    ATTR_AUDIT_BATCH,
+    ATTR_AUDIT_PROMPT,
+    ATTR_AUDIT_PROMPT_VERSION,
+    build_attr_audit_tasks,
+    check_attr_audit_output,
+    clean_entity_names_for_verify,
+    normalize_attr_audit_item,
+    select_attribution_risk_facts,
+)
 from .config import is_typesafe_decision_service, resolve_decision_mode
 from .corrections import (
     _apply_single_op_in_place,
@@ -22,6 +33,17 @@ from .corrections import (
     partition_active_corrections,
 )
 from .discovery import plan_tasks
+from .entity_scope import (
+    ENTITY_SCOPE_BATCH,
+    ENTITY_SCOPE_PROMPT,
+    ENTITY_SCOPE_PROMPT_VERSION,
+    build_entity_scope_tasks,
+    check_entity_scope_output,
+    compute_c1_proper_ratios,
+    extract_entity_scope_features,
+    fallback_entity_scope,
+    normalize_entity_scope_item,
+)
 from .interrupt import STOP_CONTROLLER
 from .life_stages import (
     TRIGGER_SOURCE_LIFE_STAGE,
@@ -280,6 +302,20 @@ def _validate_persistence(persistence: int) -> int:
     return int(persistence)
 
 
+def _validate_entity_scope(entity_scope: int) -> int:
+    """泛类实体标记开关只能为整数 0 或 1（bool 不接受）。"""
+    if not isinstance(entity_scope, int) or isinstance(entity_scope, bool) or entity_scope not in (0, 1):
+        raise ValueError("--entity-scope 只能为 0 或 1")
+    return int(entity_scope)
+
+
+def _validate_attr_audit(attr_audit: int) -> int:
+    """归属精审开关只能为整数 0 或 1（bool 不接受）。"""
+    if not isinstance(attr_audit, int) or isinstance(attr_audit, bool) or attr_audit not in (0, 1):
+        raise ValueError("--attr-audit 只能为 0 或 1")
+    return int(attr_audit)
+
+
 def _validate_verify(verify: int) -> int:
     """复核遍数须为整数 0、1 或 3（bool 不接受）。"""
     if not isinstance(verify, int) or isinstance(verify, bool) or verify not in (0, 1, 3):
@@ -344,10 +380,14 @@ def build_describe_id(
     to_chapter: int | None = None,
     decision_service: dict | None = None,
     persistence: int = 0,
+    entity_scope: int = 0,
+    attr_audit: int = 0,
 ) -> str:
     views = _validate_views(views)
     verify = _validate_verify(verify)
     persistence = _validate_persistence(persistence)
+    entity_scope = _validate_entity_scope(entity_scope)
+    attr_audit = _validate_attr_audit(attr_audit)
     _non_negative_int(entities_per_request, "entities_per_request")
     options: dict = {
         "views": int(views),
@@ -375,6 +415,10 @@ def build_describe_id(
         # persistence=0 时不写入任何持久性选项；describe-v7 退回 describe-v6 版本串，
         # 保证 describe_id 与旧版 describe-v6 逐位一致（patch 成其它版本时沿用 patch 值）。
         version = "describe-v6" if DESCRIBE_VERSION == "describe-v7" else DESCRIBE_VERSION
+    if entity_scope:
+        options["entity_scope_prompt_version"] = ENTITY_SCOPE_PROMPT_VERSION
+    if attr_audit:
+        options["attr_audit_prompt_version"] = ATTR_AUDIT_PROMPT_VERSION
     return digest([
         version,
         int(top_k),
@@ -2288,6 +2332,7 @@ def empty_rebind_summary(active_corrections: int = 0) -> dict[str, int]:
         "redirected_holders": 0,
         "ambiguous_facts": 0,
         "ambiguous_events": 0,
+        "attr_audit_reverted": 0,
     }
 
 
@@ -2301,8 +2346,12 @@ def build_entity_stages(
     text: str | None = None,
     infer_life_stages: bool = True,
     infer_time_jumps: bool = True,
+    entity_name: str = "",
+    entity_names: list[str] | None = None,
+    entity_mention_chapters: set[str] | None = None,
+    other_person_names: list[str] | None = None,
 ) -> list[dict]:
-    """按 `stage_split == True` 的保留事件、人物年龄序列及正文跨年跳跃确定性切分非空实体阶段（零模型调用）。"""
+    """按 `stage_split == True` 的保留事件、正文跨年跳跃及人物年龄序列确定性切分非空实体阶段（零模型调用）。"""
     range_start, range_end = int(range_bounds[0]), int(range_bounds[1])
     body_seq: dict[str, int] = {}
     seq = 0
@@ -2314,19 +2363,27 @@ def build_entity_stages(
     existing_splits = [ev for ev in entity_events if ev.get("stage_split") is True]
     raw_candidates = list(existing_splits)
     if infer_life_stages and kind == "person" and entity_facts:
-        life_cuts = infer_life_stage_cuts(
-            entity_facts, existing_splits, chapters, text=text,
-        )
-        raw_candidates.extend(life_cuts)
+        tj_cuts: list[dict] = []
         if infer_time_jumps:
             kept_facts = sorted(
                 [f for f in entity_facts if f.get("verdict") in (None, "keep")],
                 key=lambda f: (int(f["start"]), int(f["end"]), str(f.get("id", ""))),
             )
             tj_cuts = detect_narrative_time_jumps(
-                kept_facts, [*existing_splits, *life_cuts], chapters, text,
+                kept_facts,
+                existing_splits,
+                chapters,
+                text,
+                entity_name=entity_name,
+                entity_names=entity_names,
+                entity_mention_chapters=entity_mention_chapters,
+                other_person_names=other_person_names,
             )
             raw_candidates.extend(tj_cuts)
+        life_cuts = infer_life_stage_cuts(
+            entity_facts, [*existing_splits, *tj_cuts], chapters, text=text,
+        )
+        raw_candidates.extend(life_cuts)
 
     candidates = sorted(
         raw_candidates,
@@ -2447,6 +2504,134 @@ def _load_persona_hint_inputs(
         return roster_out, None
 
 
+def _load_all_entity_mentions_meta(
+    store: Store,
+    run_id: str,
+    snap: dict | None,
+    *,
+    text: str = "",
+    mentions_by_entity: dict[str, list[dict]] | None = None,
+    mentions_override: list[dict] | None = None,
+) -> dict:
+    """汇总全书实体提及统计、同粗类提及索引与章节分布（纯只读、完全确定性排序）。"""
+    ent_meta: dict[str, dict] = {}
+    same_name_fragments: dict[str, int] = collections.Counter()
+    entity_chapters_by_eid: dict[str, set[str]] = collections.defaultdict(set)
+    person_core_set: set[str] = set()
+
+    if isinstance(snap, dict):
+        for e in snap.get("entities") or []:
+            eid = str(e["id"])
+            nm = str(e.get("name") or "").strip()
+            ek = str(e.get("kind") or "")
+            ent_meta[eid] = {"id": eid, "name": nm, "kind": ek}
+            if nm:
+                same_name_fragments[nm.lower()] += 1
+            if ek == "person" and len(nm) >= 2:
+                person_core_set.add(nm)
+            ch_stats = e.get("chapter_stats")
+            if isinstance(ch_stats, dict):
+                for cid in ch_stats:
+                    entity_chapters_by_eid[eid].add(str(cid))
+
+    mention_to_eid: dict[str, str] = {}
+    mentions_by_eid: dict[str, list[tuple[int, int, str]]] = collections.defaultdict(list)
+    mentions_by_kind: dict[str, list[tuple[int, int, str, str, str]]] = collections.defaultdict(list)
+    surface_counts: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+    first_pos: dict[str, dict[str, int]] = collections.defaultdict(dict)
+
+    def _consume_mention(eid: str, m: dict) -> None:
+        if not eid:
+            return
+        s = int(m.get("start") or 0)
+        e_pos = int(m.get("end") or s)
+        surf = str(m.get("text") or m.get("surface") or (text[s:e_pos] if text else "")).strip()
+        mid = str(m.get("id") or "")
+        if mid:
+            mention_to_eid[mid] = eid
+        mentions_by_eid[eid].append((s, e_pos, surf))
+        if surf:
+            surface_counts[eid][surf] += 1
+            if surf not in first_pos[eid] or s < first_pos[eid][surf]:
+                first_pos[eid][surf] = s
+        ch_id = m.get("chapter_id")
+        if ch_id is not None:
+            entity_chapters_by_eid[eid].add(str(ch_id))
+        em = ent_meta.get(eid)
+        if em is not None:
+            mentions_by_kind[em["kind"]].append((s, e_pos, eid, em["name"], surf))
+
+    if mentions_override is not None:
+        for m in mentions_override:
+            if not isinstance(m, dict):
+                continue
+            if m.get("identity_status") == "not_entity_confirmed":
+                continue
+            eid = str(m.get("entity_id") or "")
+            if eid in ent_meta:
+                _consume_mention(eid, m)
+    else:
+        qrows = store.rows(
+            "SELECT entity_id, mentions_json FROM query_entity_mentions WHERE run_id=? ORDER BY entity_id",
+            (run_id,),
+        )
+        if qrows:
+            for row in qrows:
+                eid = str(row["entity_id"])
+                try:
+                    mlist = json.loads(row["mentions_json"]) if row["mentions_json"] else []
+                except (TypeError, ValueError):
+                    mlist = []
+                for m in mlist:
+                    if isinstance(m, dict):
+                        _consume_mention(eid, m)
+        elif mentions_by_entity:
+            for eid in sorted(mentions_by_entity):
+                for m in mentions_by_entity[eid]:
+                    if isinstance(m, dict):
+                        _consume_mention(str(eid), m)
+
+    for eid in mentions_by_eid:
+        mentions_by_eid[eid].sort(key=lambda x: (x[0], x[1], x[2]))
+    for kind in mentions_by_kind:
+        mentions_by_kind[kind].sort(key=lambda x: (x[0], x[1], x[2], x[4]))
+
+    other_main_name_totals: dict[str, tuple[str, int]] = {}
+    ordered_names_by_eid: dict[str, list[str]] = {}
+    for eid in sorted(ent_meta):
+        em = ent_meta[eid]
+        nm = em["name"]
+        cnts = surface_counts.get(eid, collections.Counter())
+        tot = sum(cnts.values())
+        if nm:
+            prev = other_main_name_totals.get(nm)
+            if prev is None or tot > prev[1] or (tot == prev[1] and eid < prev[0]):
+                other_main_name_totals[nm] = (eid, tot)
+        ranked = sorted(
+            cnts.items(),
+            key=lambda kv: (-kv[1], first_pos.get(eid, {}).get(kv[0], 10**9), kv[0]),
+        )
+        ordered = [nm] if nm else []
+        for s, _ in ranked[:12]:
+            if s and s not in ordered:
+                ordered.append(s)
+        ordered_names_by_eid[eid] = ordered
+
+    return {
+        "ent_meta": ent_meta,
+        "mention_to_eid": mention_to_eid,
+        "mentions_by_eid": dict(mentions_by_eid),
+        "mentions_by_kind_sorted": dict(mentions_by_kind),
+        "surface_counts_by_eid": {eid: dict(c) for eid, c in surface_counts.items()},
+        "first_pos_by_eid": dict(first_pos),
+        "entity_chapters_by_eid": dict(entity_chapters_by_eid),
+        "other_main_name_totals": other_main_name_totals,
+        "same_name_fragments": dict(same_name_fragments),
+        "person_core_names": sorted(person_core_set),
+        "ordered_names_by_eid": ordered_names_by_eid,
+    }
+
+
 def _export_document(
     store: Store,
     describe_id: str,
@@ -2463,6 +2648,8 @@ def _export_document(
     chapter_range: dict | None = None,
     event_verify_enabled: bool | None = None,
     persistence_enabled: bool = False,
+    entity_scope_enabled: bool = False,
+    attr_audit_enabled: bool = False,
     source_text: str | None = None,
     infer_life_stages: bool = True,
     infer_time_jumps: bool = True,
@@ -2473,6 +2660,8 @@ def _export_document(
     mentions_override: list[dict] | None = None,
     rebind_meta: dict | None = None,
     override_voted: tuple[list[dict], list[dict], dict, dict] | None = None,
+    override_attr_audit_dropped: list[dict] | None = None,
+    attr_audit_meta: dict | None = None,
 ) -> dict:
     chapters_list = list(chapters or [])
     if chapter_range is None or range_bounds is None:
@@ -2487,8 +2676,12 @@ def _export_document(
     review_rows = store.rows(
         "SELECT * FROM describe_reviews WHERE describe_id=? ORDER BY task_id,id", (describe_id,),
     )
+    attr_audit_dropped: list[dict] = []
+    total_pre_audit_facts = 0
     if override_voted is not None:
         voted_facts, voted_events, verification, event_verification = override_voted
+        attr_audit_dropped = list(override_attr_audit_dropped or [])
+        total_pre_audit_facts = len(voted_facts) + len(attr_audit_dropped)
     else:
         raw_facts = _raw_facts_with_views(store, describe_id)
         raw_events = _raw_events_with_views(store, describe_id)
@@ -2499,6 +2692,31 @@ def _export_document(
             )
         else:
             verification = {"enabled": False}
+
+        total_pre_audit_facts = len(voted_facts)
+        if attr_audit_enabled:
+            audit_map = _attr_audit_map(store, describe_id)
+            kept_after_audit: list[dict] = []
+            for item in voted_facts:
+                fid = str(item["id"])
+                av = audit_map.get(fid)
+                if av is not None and av.get("verdict") == "drop":
+                    attr_audit_dropped.append({
+                        "actual_subject": str(av.get("actual_subject") or ""),
+                        "chapter_id": item.get("chapter_id"),
+                        "end": int(item["end"]),
+                        "entity_id": str(item["entity_id"]),
+                        "fact_id": fid,
+                        "quote": str(item.get("quote") or ""),
+                        "risk_reasons": list(av.get("risk_reasons") or []),
+                        "start": int(item["start"]),
+                    })
+                else:
+                    kept_after_audit.append(item)
+            attr_audit_dropped.sort(
+                key=lambda x: (str(x["entity_id"]), int(x["start"]), int(x["end"]), str(x["fact_id"])),
+            )
+            voted_facts = kept_after_audit
 
         voted_events = vote_facts(raw_events, views=views, field="event_type")
         if event_verify_enabled:
@@ -2533,6 +2751,14 @@ def _export_document(
         for item in voted_facts:
             item["persistence"] = label_map.get(str(item["id"])) if persistence_enabled else None
 
+    mention_meta: dict | None = None
+    if snap is not None and infer_life_stages and infer_time_jumps:
+        mention_meta = _load_all_entity_mentions_meta(
+            store, run_id, snap, text=source_text or "", mentions_override=mentions_override,
+        )
+
+    scope_map = _entity_scope_map(store, describe_id) if entity_scope_enabled else {}
+
     facts_by_entity: dict[str, list[dict]] = {}
     for item in voted_facts:
         facts_by_entity.setdefault(item["entity_id"], []).append(item)
@@ -2541,20 +2767,30 @@ def _export_document(
         events_by_entity.setdefault(item["entity_id"], []).append(item)
     entities: list[dict] = []
     for ent in top_entities:
+        eid = ent["entity_id"]
         entity_facts = sorted(
-            facts_by_entity.get(ent["entity_id"], []),
+            facts_by_entity.get(eid, []),
             key=lambda item: (int(item["start"]), int(item["end"]), str(item["facet"]), str(item["id"])),
         )
         entity_events = sorted(
-            events_by_entity.get(ent["entity_id"], []),
+            events_by_entity.get(eid, []),
             key=lambda item: (int(item["start"]), int(item["end"]), str(item["event_type"]), str(item["id"])),
         )
         covered = {item["facet"] for item in entity_facts}
+        stage_kwargs: dict = {}
+        if mention_meta is not None and ent["kind"] == "person":
+            stage_kwargs = {
+                "entity_name": ent["name"],
+                "entity_names": mention_meta["ordered_names_by_eid"].get(eid),
+                "entity_mention_chapters": mention_meta["entity_chapters_by_eid"].get(eid),
+                "other_person_names": mention_meta["person_core_names"],
+            }
         stages = build_entity_stages(
             ent["kind"], entity_facts, entity_events, chapters_list, range_bounds,
             text=source_text,
             infer_life_stages=infer_life_stages,
             infer_time_jumps=infer_time_jumps,
+            **stage_kwargs,
         )
         persistence_counts = {"trait": 0, "stage": 0, "scene": 0, "unlabeled": 0}
         for fact in entity_facts:
@@ -2564,7 +2800,7 @@ def _export_document(
             else:
                 persistence_counts["unlabeled"] += 1
         ent_doc = {
-            "entity_id": ent["entity_id"],
+            "entity_id": eid,
             "kind": ent["kind"],
             "kind_rank": ent["kind_rank"],
             "name": ent["name"],
@@ -2576,6 +2812,10 @@ def _export_document(
         }
         if timeline_profiles:
             ent_doc = build_entity_timeline_profiles(ent_doc, chapters_list, text=source_text)
+        if entity_scope_enabled:
+            sc = scope_map.get(eid) or fallback_entity_scope()
+            ent_doc["entity_scope"] = sc["entity_scope"]
+            ent_doc["entity_scope_detail"] = dict(sc["entity_scope_detail"])
         entities.append(ent_doc)
     reviews = []
     for row in review_rows:
@@ -2585,7 +2825,17 @@ def _export_document(
             "reason": row["reason"],
             "data": json.loads(row["data"]),
         })
-    normalized_stats = {k: stats[k] for k in sorted(stats)} if isinstance(stats, dict) else stats
+    stats_out = dict(stats) if isinstance(stats, dict) else stats
+    if isinstance(stats_out, dict):
+        if entity_scope_enabled:
+            stats_out["entity_scope"] = _entity_scope_summary(store, run_id, describe_id, entities)
+        if attr_audit_enabled:
+            stats_out["attr_audit"] = _attr_audit_summary(
+                store, run_id, describe_id, attr_audit_dropped,
+                total_pre_audit=total_pre_audit_facts,
+                attr_audit_meta=attr_audit_meta,
+            )
+    normalized_stats = {k: stats_out[k] for k in sorted(stats_out)} if isinstance(stats_out, dict) else stats_out
     document = {
         "describe_id": describe_id,
         "run_id": run_id,
@@ -2601,6 +2851,10 @@ def _export_document(
         "persistence": _persistence_summary(store, describe_id, persistence_enabled),
         "stats": normalized_stats,
     }
+    if attr_audit_enabled:
+        document["attribution_audit"] = {
+            "dropped": attr_audit_dropped,
+        }
     if persona_hints:
         if snap is not None and source_text:
             document["persona_alias_hints"] = propose_persona_link_hints(
@@ -2674,6 +2928,8 @@ def rebind_describe_for_corrections(
     *,
     event_verify_enabled: bool,
     has_event_verdicts: bool,
+    audit_map: dict[str, dict] | None = None,
+    dropped_out: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict], dict[str, int]]:
     """纯内存确定性更正投影重绑（严禁写回 SQLite 原表，保证 revoke 100% 原始字节可逆）。"""
     by_id = {str(ent["id"]): ent for ent in snap.get("entities", [])}
@@ -2688,6 +2944,7 @@ def rebind_describe_for_corrections(
 
     merge_direct: dict[str, str] = {}
     origin_partition: dict[str, dict[str, list[dict]]] = {}
+    touched_eids: set[str] = set()
     saved_roster = store.records(run_id, "roster_output")
     chapter_order = {str(ch["id"]): idx for idx, ch in enumerate(chapters)}
 
@@ -2718,9 +2975,31 @@ def rebind_describe_for_corrections(
             mid: str(m["entity_id"]) for mid, m in mentions_by_id.items()
         }
         for corr in delta_corrs:
-            if corr.get("op") == "merge":
-                args = corr.get("args") or {}
-                merge_direct[str(args["merged_entity_id"])] = str(args["target_entity_id"])
+            op = corr.get("op")
+            args = corr.get("args") or {}
+            if op == "merge":
+                m_eid = str(args["merged_entity_id"])
+                t_eid = str(args["target_entity_id"])
+                merge_direct[m_eid] = t_eid
+                touched_eids.add(m_eid)
+                touched_eids.add(t_eid)
+            elif op == "split-surface":
+                touched_eids.add(str(args["entity_id"]))
+                touched_eids.add(digest(["correction-split", str(corr["id"])]))
+            elif op == "assign":
+                mid = str(args["mention_id"])
+                if mid in baseline_owner:
+                    touched_eids.add(baseline_owner[mid])
+                tgt = str(args.get("target") or "")
+                if tgt == "new":
+                    touched_eids.add(digest(["correction-assign", str(corr["id"])]))
+                elif tgt:
+                    touched_eids.add(tgt)
+            elif op == "not-entity":
+                mid = str(args["mention_id"])
+                if mid in baseline_owner:
+                    touched_eids.add(baseline_owner[mid])
+                touched_eids.add(digest(["correction-not-entity", mid]))
             _apply_single_op_in_place(
                 corr, entities_by_id, mentions_by_id, chapter_order, id_rev, non_id_rev,
             )
@@ -2753,19 +3032,32 @@ def rebind_describe_for_corrections(
             op = corr.get("op")
             args = corr.get("args") or {}
             if op == "merge":
-                merge_direct[str(args["merged_entity_id"])] = str(args["target_entity_id"])
+                m_eid = str(args["merged_entity_id"])
+                t_eid = str(args["target_entity_id"])
+                merge_direct[m_eid] = t_eid
+                touched_eids.add(m_eid)
+                touched_eids.add(t_eid)
             elif op == "split-surface":
                 old_eid = str(args["entity_id"])
                 new_eid = digest(["correction-split", str(corr["id"])])
+                touched_eids.add(old_eid)
+                touched_eids.add(new_eid)
                 part = origin_partition.setdefault(old_eid, {})
                 if old_eid in active_by_id:
                     part[old_eid] = _load_qmentions(old_eid)
                 if new_eid in active_by_id:
                     part[new_eid] = _load_qmentions(new_eid)
+            elif op == "assign":
+                tgt = str(args.get("target") or "")
+                if tgt == "new":
+                    touched_eids.add(digest(["correction-assign", str(corr["id"])]))
+                elif tgt:
+                    touched_eids.add(tgt)
             elif op == "not-entity":
                 mid = str(args["mention_id"])
                 ne_id = digest(["correction-not-entity", mid])
                 not_entity_eids.add(ne_id)
+                touched_eids.add(ne_id)
 
     merge_redirect: dict[str, str] = {}
     for old_eid in merge_direct:
@@ -2775,6 +3067,8 @@ def rebind_describe_for_corrections(
             seen.add(cur)
             cur = merge_direct[cur]
         merge_redirect[old_eid] = cur
+        if old_eid in touched_eids:
+            touched_eids.add(cur)
 
     summary = empty_rebind_summary(len(active_user))
 
@@ -2882,11 +3176,31 @@ def rebind_describe_for_corrections(
         return (chosen, chosen != orig_eid)
 
     projected_facts: list[dict] = []
+    rebound_dropped: list[dict] = []
     for fact in voted_facts:
         dest, reassigned = _route_item(fact, is_event=False)
         if dest is None:
             summary["dropped_not_entity_facts"] += 1
             continue
+        if audit_map:
+            fid = str(fact["id"])
+            av = audit_map.get(fid)
+            if av is not None and av.get("verdict") == "drop":
+                orig_eid = str(fact["entity_id"])
+                if orig_eid in touched_eids or str(dest) in touched_eids:
+                    summary["attr_audit_reverted"] += 1
+                else:
+                    rebound_dropped.append({
+                        "actual_subject": str(av.get("actual_subject") or ""),
+                        "chapter_id": fact.get("chapter_id"),
+                        "end": int(fact["end"]),
+                        "entity_id": str(dest),
+                        "fact_id": fid,
+                        "quote": str(fact.get("quote") or ""),
+                        "risk_reasons": list(av.get("risk_reasons") or []),
+                        "start": int(fact["start"]),
+                    })
+                    continue
         entry = dict(fact)
         entry["entity_id"] = dest
         if reassigned:
@@ -2898,6 +3212,11 @@ def rebind_describe_for_corrections(
                 entry["holder_entity_id"] = new_holder
                 summary["redirected_holders"] += 1
         projected_facts.append(entry)
+    if dropped_out is not None:
+        rebound_dropped.sort(
+            key=lambda x: (str(x["entity_id"]), int(x["start"]), int(x["end"]), str(x["fact_id"])),
+        )
+        dropped_out.extend(rebound_dropped)
 
     projected_events: list[dict] = []
     for ev in voted_events:
@@ -3211,6 +3530,9 @@ def export_describe_run(
 
     event_verify_enabled = verify in (1, 3) and bool(config.get("event_verify_prompt_version"))
     persistence_enabled = bool(config.get("persistence"))
+    entity_scope_enabled = bool(config.get("entity_scope") or config.get("entity_scope_prompt_version"))
+    attr_audit_enabled = bool(config.get("attr_audit") or config.get("attr_audit_prompt_version"))
+    attr_audit_meta = state.get("attr_audit_meta") if isinstance(state.get("attr_audit_meta"), dict) else None
 
     stored_stats = state.get("stats")
     if isinstance(stored_stats, dict):
@@ -3275,6 +3597,8 @@ def export_describe_run(
         for item in voted_facts:
             item["persistence"] = label_map.get(str(item["id"])) if persistence_enabled else None
 
+        rebound_dropped: list[dict] = []
+        audit_map = _attr_audit_map(store, describe_id) if attr_audit_enabled else None
         rebound_top_entities, rebound_facts, rebound_events, rebind_summary = (
             rebind_describe_for_corrections(
                 store,
@@ -3291,6 +3615,8 @@ def export_describe_run(
                 voted_events,
                 event_verify_enabled=event_verify_enabled,
                 has_event_verdicts=has_event_verdicts,
+                audit_map=audit_map,
+                dropped_out=rebound_dropped,
             )
         )
         if event_verify_enabled and has_event_verdicts:
@@ -3307,6 +3633,8 @@ def export_describe_run(
             chapter_range=chapter_range,
             event_verify_enabled=event_verify_enabled,
             persistence_enabled=persistence_enabled,
+            entity_scope_enabled=entity_scope_enabled,
+            attr_audit_enabled=attr_audit_enabled,
             source_text=source_text,
             infer_life_stages=infer_life_stages,
             infer_time_jumps=infer_time_jumps,
@@ -3321,6 +3649,8 @@ def export_describe_run(
                 "rebind_summary": rebind_summary,
             },
             override_voted=(rebound_facts, rebound_events, verification, event_verification),
+            override_attr_audit_dropped=rebound_dropped,
+            attr_audit_meta=attr_audit_meta,
         )
     else:
         top_entities: list[dict] = []
@@ -3349,6 +3679,8 @@ def export_describe_run(
             chapter_range=chapter_range,
             event_verify_enabled=event_verify_enabled,
             persistence_enabled=persistence_enabled,
+            entity_scope_enabled=entity_scope_enabled,
+            attr_audit_enabled=attr_audit_enabled,
             source_text=source_text,
             infer_life_stages=infer_life_stages,
             infer_time_jumps=infer_time_jumps,
@@ -3357,6 +3689,7 @@ def export_describe_run(
             snap=snap,
             roster_out=roster_out,
             mentions_override=mentions_override,
+            attr_audit_meta=attr_audit_meta,
         )
     if out is not None:
         write_json(Path(out), document)
@@ -3979,6 +4312,360 @@ def _persistence_summary(store: Store, describe_id: str, enabled: bool) -> dict:
     return {"enabled": bool(enabled), "requests": requests, "failed_entities": failed}
 
 
+def _run_entity_scope(
+    store: Store,
+    models,
+    run_id: str,
+    describe_id: str,
+    top_entities: list[dict],
+    facts: list[dict],
+    mention_meta: dict,
+    text: str,
+    concurrency: int,
+    *,
+    on_total=None,
+    on_tick=None,
+) -> tuple[int, int]:
+    """对 top_entities 执行泛类／品类实体批判定（每批 20 实体，支持断点续跑与中断）。"""
+    c1_ratios, _ = compute_c1_proper_ratios(store, run_id, mention_meta["mention_to_eid"])
+    facts_by_eid: dict[str, list[dict]] = {}
+    for f in facts:
+        facts_by_eid.setdefault(str(f["entity_id"]), []).append(f)
+
+    features_list: list[dict] = []
+    for ent in top_entities:
+        eid = str(ent["entity_id"])
+        nm = str(ent.get("name") or "").strip()
+        ek = str(ent.get("kind") or "")
+        cleaned_names, _ = clean_entity_names_for_verify(
+            eid,
+            nm,
+            ek,
+            mention_meta["surface_counts_by_eid"].get(eid) or {},
+            other_main_name_totals=mention_meta["other_main_name_totals"],
+            first_pos_map=mention_meta["first_pos_by_eid"].get(eid) or {},
+            max_names=6,
+        )
+        feat = extract_entity_scope_features(
+            ent,
+            facts=facts_by_eid.get(eid, []),
+            c1_proper_ratio=c1_ratios.get(eid),
+            mention_spans=mention_meta["mentions_by_eid"].get(eid) or [],
+            text=text,
+            same_name_fragments=mention_meta["same_name_fragments"].get(nm.lower(), 1),
+            clean_names=cleaned_names or ([nm] if nm else []),
+        )
+        features_list.append(feat)
+
+    tasks = build_entity_scope_tasks(describe_id, features_list, batch_size=ENTITY_SCOPE_BATCH)
+    if on_total is not None:
+        on_total(len(tasks))
+    completed_ids = {
+        row["id"] for row in store.rows(
+            "SELECT id FROM describe_tasks WHERE describe_id=? AND status='completed'",
+            (describe_id,),
+        )
+    }
+    pending = [task for task in tasks if task["id"] not in completed_ids]
+    if not pending:
+        return len(tasks), 0
+
+    def worker(task: dict) -> dict:
+        value, request_id = models.generate(
+            ENTITY_SCOPE_PROMPT, task["state"], "describe-entity-scope",
+            check_entity_scope_output, max_tokens=3072, temperature=0,
+        )
+        return {"value": value, "request_id": request_id}
+
+    written = 0
+    for task, result, error in bounded_map(pending, worker, concurrency):
+        if error is not None:
+            if isinstance(error, BudgetError):
+                raise error
+            if isinstance(error, ModelError) and error.status is not None:
+                raise error
+            if isinstance(error, ModelError):
+                fallback_scopes = {eid: fallback_entity_scope() for eid in task["entity_ids"]}
+                store.execute(
+                    "INSERT OR REPLACE INTO describe_tasks VALUES(?,?,?,?,?,?,?,?)",
+                    (describe_id, task["id"], None, task["start"], task["end"],
+                     "failed", dumps({"stage": "describe-entity-scope", "scopes": fallback_scopes, "error": "invalid-output"}),
+                     str(error)[:200]),
+                )
+                written += 1
+                if on_tick is not None:
+                    on_tick()
+                continue
+            raise error
+        raw_items = result["value"].get("items") or []
+        by_id: dict[str, dict] = {}
+        for item in raw_items:
+            if isinstance(item, dict) and item.get("id") is not None:
+                by_id[str(item["id"])] = item
+        scopes: dict[str, dict] = {}
+        for eid in task["entity_ids"]:
+            scopes[eid] = normalize_entity_scope_item(
+                by_id.get(eid), kind=task["entity_kinds"].get(eid, ""),
+            )
+        store.execute(
+            "INSERT OR REPLACE INTO describe_tasks VALUES(?,?,?,?,?,?,?,?)",
+            (describe_id, task["id"], None, task["start"], task["end"],
+             "completed", dumps({"stage": "describe-entity-scope", "scopes": scopes, "request_id": result["request_id"]}), None),
+        )
+        written += 1
+        if on_tick is not None:
+            on_tick()
+    return len(tasks), written
+
+
+def _entity_scope_map(store: Store, describe_id: str) -> dict[str, dict]:
+    """从 describe_tasks 读回 entity_scope-* 任务的 entity_id → scope 映射。"""
+    mapping: dict[str, dict] = {}
+    for row in store.rows(
+        "SELECT id, result FROM describe_tasks WHERE describe_id=? AND id LIKE 'entity_scope-%' ORDER BY id",
+        (describe_id,),
+    ):
+        try:
+            payload = json.loads(row["result"]) if row["result"] else None
+        except (TypeError, ValueError):
+            payload = None
+        if not isinstance(payload, dict):
+            continue
+        scopes = payload.get("scopes")
+        if not isinstance(scopes, dict):
+            continue
+        for eid, sc in scopes.items():
+            if isinstance(sc, dict) and sc.get("entity_scope") in ("individual", "generic_category"):
+                det = sc.get("entity_scope_detail") if isinstance(sc.get("entity_scope_detail"), dict) else {}
+                mapping[str(eid)] = {
+                    "entity_scope": str(sc["entity_scope"]),
+                    "entity_scope_detail": {
+                        "reason": str(det.get("reason") or "")[:120],
+                        "source": str(det.get("source") or "llm"),
+                        "subtype": str(det.get("subtype") or "unique_entity"),
+                    },
+                }
+    return mapping
+
+
+def _entity_scope_summary(
+    store: Store,
+    run_id: str,
+    describe_id: str,
+    entities: list[dict],
+) -> dict:
+    rows = store.rows(
+        "SELECT status FROM calls WHERE run_id=? AND invocation=? AND stage='describe-entity-scope'",
+        (run_id, describe_id),
+    )
+    cached = sum(1 for row in rows if row["status"] == "cached")
+    requests = sum(1 for row in rows if row["status"] != "cached")
+    generic = sum(1 for e in entities if e.get("entity_scope") == "generic_category")
+    individual = sum(1 for e in entities if e.get("entity_scope") == "individual")
+    fallback = sum(
+        1 for e in entities
+        if isinstance(e.get("entity_scope_detail"), dict)
+        and e["entity_scope_detail"].get("source") == "fallback"
+    )
+    return {
+        "cached": cached,
+        "enabled": True,
+        "entities": len(entities),
+        "fallback": fallback,
+        "generic": generic,
+        "individual": individual,
+        "requests": requests,
+    }
+
+
+def _run_attr_audit(
+    store: Store,
+    models,
+    describe_id: str,
+    top_entities: list[dict],
+    facts: list[dict],
+    mention_meta: dict,
+    text: str,
+    concurrency: int,
+    *,
+    on_total=None,
+    on_tick=None,
+) -> tuple[int, int, dict]:
+    """对存在归属风险的事实运行后置定向归属精审（每批 10 条，支持断点续跑与中断）。"""
+    entity_kinds: dict[str, str] = {}
+    entity_main_names: dict[str, str] = {}
+    cleaned_names_by_eid: dict[str, list[str]] = {}
+    filtered_aliases_by_eid: dict[str, list[str]] = {}
+
+    for ent in top_entities:
+        eid = str(ent["entity_id"])
+        nm = str(ent.get("name") or "").strip()
+        ek = str(ent.get("kind") or "")
+        entity_kinds[eid] = ek
+        entity_main_names[eid] = nm
+        cleaned, filt = clean_entity_names_for_verify(
+            eid,
+            nm,
+            ek,
+            mention_meta["surface_counts_by_eid"].get(eid) or {},
+            other_main_name_totals=mention_meta["other_main_name_totals"],
+            first_pos_map=mention_meta["first_pos_by_eid"].get(eid) or {},
+            max_names=8,
+        )
+        cleaned_names_by_eid[eid] = cleaned
+        filtered_aliases_by_eid[eid] = [str(x["surface"]) for x in filt]
+
+    risk_map = select_attribution_risk_facts(
+        facts,
+        entity_kinds=entity_kinds,
+        entity_main_names=entity_main_names,
+        cleaned_names_by_eid=cleaned_names_by_eid,
+        filtered_aliases_by_eid=filtered_aliases_by_eid,
+        mentions_by_kind_sorted=mention_meta["mentions_by_kind_sorted"],
+        text=text,
+    )
+    risk_facts = [f for f in facts if str(f["id"]) in risk_map]
+    meta = {
+        "risk_items": len(risk_facts),
+        "safe_bypassed": len(facts) - len(risk_facts),
+    }
+
+    tasks = build_attr_audit_tasks(
+        describe_id,
+        risk_facts,
+        risk_map=risk_map,
+        entity_kinds=entity_kinds,
+        cleaned_names_by_eid=cleaned_names_by_eid,
+        mentions_by_kind_sorted=mention_meta["mentions_by_kind_sorted"],
+        text=text,
+        batch_size=ATTR_AUDIT_BATCH,
+    )
+    if on_total is not None:
+        on_total(len(tasks))
+    completed_ids = {
+        row["id"] for row in store.rows(
+            "SELECT id FROM describe_tasks WHERE describe_id=? AND status='completed'",
+            (describe_id,),
+        )
+    }
+    pending = [task for task in tasks if task["id"] not in completed_ids]
+    if not pending:
+        return len(tasks), 0, meta
+
+    def worker(task: dict) -> dict:
+        value, request_id = models.generate(
+            ATTR_AUDIT_PROMPT, task["state"], "describe-attr-audit",
+            check_attr_audit_output, max_tokens=2048, temperature=0,
+        )
+        return {"value": value, "request_id": request_id}
+
+    written = 0
+    for task, result, error in bounded_map(pending, worker, concurrency):
+        if error is not None:
+            if isinstance(error, BudgetError):
+                raise error
+            if isinstance(error, ModelError) and error.status is not None:
+                raise error
+            if isinstance(error, ModelError):
+                fallback_items = {
+                    fid: normalize_attr_audit_item(None, risk_reasons=task["short_to_reasons"].get(sid) or [])
+                    for sid, fid in task["short_to_fact"].items()
+                }
+                store.execute(
+                    "INSERT OR REPLACE INTO describe_tasks VALUES(?,?,?,?,?,?,?,?)",
+                    (describe_id, task["id"], None, task["start"], task["end"],
+                     "failed", dumps({"stage": "describe-attr-audit", "items": fallback_items, "error": "invalid-output"}),
+                     str(error)[:200]),
+                )
+                written += 1
+                if on_tick is not None:
+                    on_tick()
+                continue
+            raise error
+        raw_items = result["value"].get("items") or []
+        by_sid: dict[str, dict] = {}
+        for item in raw_items:
+            if isinstance(item, dict) and item.get("id") is not None:
+                by_sid[str(item["id"])] = item
+        items_out: dict[str, dict] = {}
+        for sid, fid in task["short_to_fact"].items():
+            items_out[fid] = normalize_attr_audit_item(
+                by_sid.get(sid),
+                risk_reasons=task["short_to_reasons"].get(sid) or [],
+            )
+        store.execute(
+            "INSERT OR REPLACE INTO describe_tasks VALUES(?,?,?,?,?,?,?,?)",
+            (describe_id, task["id"], None, task["start"], task["end"],
+             "completed", dumps({"stage": "describe-attr-audit", "items": items_out, "request_id": result["request_id"]}), None),
+        )
+        written += 1
+        if on_tick is not None:
+            on_tick()
+    return len(tasks), written, meta
+
+
+def _attr_audit_map(store: Store, describe_id: str) -> dict[str, dict]:
+    """从 describe_tasks 读回 attr_audit-* 任务的 fact_id → verdict 映射。"""
+    mapping: dict[str, dict] = {}
+    for row in store.rows(
+        "SELECT id, result FROM describe_tasks WHERE describe_id=? AND id LIKE 'attr_audit-%' ORDER BY id",
+        (describe_id,),
+    ):
+        try:
+            payload = json.loads(row["result"]) if row["result"] else None
+        except (TypeError, ValueError):
+            payload = None
+        if not isinstance(payload, dict):
+            continue
+        items = payload.get("items")
+        if not isinstance(items, dict):
+            continue
+        for fid, entry in items.items():
+            if isinstance(entry, dict):
+                v = str(entry.get("verdict") or "keep").strip().lower()
+                mapping[str(fid)] = {
+                    "actual_subject": str(entry.get("actual_subject") or "")[:120],
+                    "reason": "wrong_entity" if v == "drop" else None,
+                    "risk_reasons": list(entry.get("risk_reasons") or []),
+                    "verdict": "drop" if v == "drop" else "keep",
+                }
+    return mapping
+
+
+def _attr_audit_summary(
+    store: Store,
+    run_id: str,
+    describe_id: str,
+    dropped_list: list[dict],
+    *,
+    total_pre_audit: int,
+    attr_audit_meta: dict | None = None,
+) -> dict:
+    rows = store.rows(
+        "SELECT status FROM calls WHERE run_id=? AND invocation=? AND stage='describe-attr-audit'",
+        (run_id, describe_id),
+    )
+    cached = sum(1 for row in rows if row["status"] == "cached")
+    requests = sum(1 for row in rows if row["status"] != "cached")
+    audit_map = _attr_audit_map(store, describe_id)
+    audited = len(audit_map)
+    if isinstance(attr_audit_meta, dict) and "risk_items" in attr_audit_meta:
+        risk_items = int(attr_audit_meta["risk_items"])
+        safe_bypassed = int(attr_audit_meta.get("safe_bypassed", max(0, total_pre_audit - risk_items)))
+    else:
+        risk_items = audited
+        safe_bypassed = max(0, total_pre_audit - risk_items)
+    return {
+        "audited": audited,
+        "cached": cached,
+        "dropped": len(dropped_list),
+        "enabled": True,
+        "requests": requests,
+        "risk_items": risk_items,
+        "safe_bypassed": safe_bypassed,
+    }
+
+
 def run_describe(
     store: Store,
     run_id: str,
@@ -4000,6 +4687,8 @@ def run_describe(
     decision_concurrency: int = 8,
     decision_mode: str | None = None,
     persistence: int = 0,
+    entity_scope: int = 0,
+    attr_audit: int = 0,
 ) -> dict:
     begin = time.monotonic()
     if not isinstance(concurrency, int) or not 1 <= concurrency <= 32:
@@ -4009,6 +4698,8 @@ def run_describe(
     views = _validate_views(views)
     verify = _validate_verify(verify)
     persistence = _validate_persistence(persistence)
+    entity_scope = _validate_entity_scope(entity_scope)
+    attr_audit = _validate_attr_audit(attr_audit)
     _non_negative_int(entities_per_request, "entities_per_request")
     kinds_list = _normalize_kinds(kinds)
     top_k = _validate_top_k(top_k)
@@ -4057,6 +4748,8 @@ def run_describe(
         to_chapter=tc_id,
         decision_service=dec_public,
         persistence=persistence,
+        entity_scope=entity_scope,
+        attr_audit=attr_audit,
     )
     config = {
         "describe_version": DESCRIBE_VERSION if persistence else "describe-v6",
@@ -4081,6 +4774,12 @@ def run_describe(
     if persistence:
         config["persistence"] = 1
         config["persistence_prompt_version"] = PERSISTENCE_PROMPT_VERSION
+    if entity_scope:
+        config["entity_scope"] = 1
+        config["entity_scope_prompt_version"] = ENTITY_SCOPE_PROMPT_VERSION
+    if attr_audit:
+        config["attr_audit"] = 1
+        config["attr_audit_prompt_version"] = ATTR_AUDIT_PROMPT_VERSION
     if dec_public is not None:
         config["decision"] = dec_public
     prev_completed_wall: float | None = None
@@ -4124,6 +4823,8 @@ def run_describe(
         "verify_total": 0 if verify not in (1, 3) else None,
         "event_verify_total": 0 if verify not in (1, 3) else None,
         "persistence_total": 0 if persistence != 1 else None,
+        "entity_scope_total": 0 if entity_scope != 1 else None,
+        "attr_audit_total": 0 if attr_audit != 1 else None,
     }
     hb_begin = time.perf_counter()
     last_heartbeat_hb = hb_begin
@@ -4235,8 +4936,14 @@ def run_describe(
     verify_completed_new = 0
     event_verify_completed_new = 0
     persistence_completed_new = 0
+    entity_scope_completed_new = 0
+    attr_audit_completed_new = 0
     verify_task_count = 0
     event_verify_task_count = 0
+    entity_scope_task_count = 0
+    attr_audit_task_count = 0
+    attr_audit_meta: dict | None = None
+    active_facts: list[dict] | None = None
     try:
         if STOP_CONTROLLER.stop_requested():
             raise RunInterrupted(abandoned_inflight=STOP_CONTROLLER.abandoned_inflight())
@@ -4388,6 +5095,56 @@ def run_describe(
                 on_total=_set_persistence_total,
                 on_tick=lambda: _write_runtime_state("running"),
             )
+
+        if entity_scope == 1 or attr_audit == 1:
+            if active_facts is None:
+                voted_facts = vote_facts(
+                    _raw_facts_with_views(store, describe_id), views=views, field="facet",
+                )
+                if verify in (1, 3):
+                    kept_fact_ids = {
+                        str(row["fact_id"])
+                        for row in store.rows(
+                            "SELECT fact_id FROM fact_verdicts WHERE describe_id=? AND verdict='keep'",
+                            (describe_id,),
+                        )
+                    }
+                    active_facts = [f for f in voted_facts if str(f["id"]) in kept_fact_ids]
+                else:
+                    active_facts = voted_facts
+            mention_meta_run = _load_all_entity_mentions_meta(
+                store, run_id, snap, text=text, mentions_by_entity=mentions_by_entity,
+            )
+
+        if entity_scope == 1:
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted(abandoned_inflight=STOP_CONTROLLER.abandoned_inflight())
+
+            def _set_entity_scope_total(n: int) -> None:
+                progress_totals["entity_scope_total"] = int(n)
+                _write_runtime_state("running", force=True)
+
+            entity_scope_task_count, entity_scope_completed_new = _run_entity_scope(
+                store, models, run_id, describe_id, top_entities, active_facts or [],
+                mention_meta_run, text, concurrency,
+                on_total=_set_entity_scope_total,
+                on_tick=lambda: _write_runtime_state("running"),
+            )
+
+        if attr_audit == 1:
+            if STOP_CONTROLLER.stop_requested():
+                raise RunInterrupted(abandoned_inflight=STOP_CONTROLLER.abandoned_inflight())
+
+            def _set_attr_audit_total(n: int) -> None:
+                progress_totals["attr_audit_total"] = int(n)
+                _write_runtime_state("running", force=True)
+
+            attr_audit_task_count, attr_audit_completed_new, attr_audit_meta = _run_attr_audit(
+                store, models, describe_id, top_entities, active_facts or [],
+                mention_meta_run, text, concurrency,
+                on_total=_set_attr_audit_total,
+                on_tick=lambda: _write_runtime_state("running"),
+            )
     except Exception as exc:
         is_interrupted = isinstance(exc, RunInterrupted) or (
             isinstance(exc, BudgetError) and exc.category == "interrupted"
@@ -4408,6 +5165,8 @@ def run_describe(
         and verify_completed_new == 0
         and event_verify_completed_new == 0
         and persistence_completed_new == 0
+        and entity_scope_completed_new == 0
+        and attr_audit_completed_new == 0
     )
     effective_wall = prev_completed_wall if is_pure_cache_replay else (wall_seconds_prior + elapsed)
     stats = _metrics(store, run_id, describe_id, effective_wall)
@@ -4428,14 +5187,17 @@ def run_describe(
         chapter_range=chapter_range,
         event_verify_enabled=verify in (1, 3),
         persistence_enabled=persistence == 1,
+        entity_scope_enabled=entity_scope == 1,
+        attr_audit_enabled=attr_audit == 1,
         source_text=text,
         snap=snap,
         roster_out=roster_out,
         mentions_override=mentions_override,
+        attr_audit_meta=attr_audit_meta,
     )
     if out is not None:
         write_json(Path(out), document)
-    completed_state = {
+    completed_state: dict = {
         "status": "completed",
         "views": views,
         "verify": verify,
@@ -4443,6 +5205,8 @@ def run_describe(
         "result_revision": snap["meta"].get("result_revision"),
         "active_correction_ids": [str(c["id"]) for c in active_user],
     }
+    if attr_audit_meta is not None:
+        completed_state["attr_audit_meta"] = attr_audit_meta
     store.execute(
         "UPDATE describe_runs SET state=?,updated=? WHERE id=?",
         (dumps(completed_state), utc_now(), describe_id),
@@ -4457,6 +5221,14 @@ def run_describe(
         "scene_appearances": sum(int(entity.get("total_scene_appearances", 0)) for entity in document["entities"]),
         "persona_alias_hints": len(document.get("persona_alias_hints") or []),
     }
+    if entity_scope == 1:
+        counts["generic_entities"] = sum(
+            1 for entity in document["entities"] if entity.get("entity_scope") == "generic_category"
+        )
+    if attr_audit == 1:
+        counts["attr_audit_dropped"] = len(
+            (document.get("attribution_audit") or {}).get("dropped") or []
+        )
     return {
         "describe_id": describe_id,
         "run_id": run_id,
@@ -4473,6 +5245,12 @@ def run_describe(
         "event_verify_tasks": event_verify_task_count,
         "new_event_verify_tasks": event_verify_completed_new,
         "persistence": persistence,
+        "entity_scope": entity_scope,
+        "attr_audit": attr_audit,
+        "entity_scope_tasks": entity_scope_task_count,
+        "new_entity_scope_tasks": entity_scope_completed_new,
+        "attr_audit_tasks": attr_audit_task_count,
+        "new_attr_audit_tasks": attr_audit_completed_new,
         "replay_wall_seconds": round(elapsed, 4),
         "document": document,
     }

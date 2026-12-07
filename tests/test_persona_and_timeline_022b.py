@@ -1299,7 +1299,7 @@ class EndToEndAndFrozenGuardTests(unittest.TestCase):
         )
         self.assertEqual(
             _sha256_text(inspect.getsource(build_describe_id)),
-            "46b51c15b8e8ce1ea842be131fcf8f316cf216a51c9ff9b561cd4f188671fdf4",
+            "7d3f06b5ab46d69fbb433cf9aec0e4cd0e7468497be88ca4128bdf9c06b3537a",
         )
         self.assertEqual(
             build_describe_id(

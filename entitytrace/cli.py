@@ -233,6 +233,10 @@ def _build_parser() -> _CliParser:
                           help="Decision 阶段并发上限（1—16，默认 8）")
     describe.add_argument("--persistence", type=int, choices=[0, 1], default=1,
                           help="是否为导出事实打持久性标签 trait/stage/scene（默认 1 启用，0 关闭且 describe_id 与旧版 describe-v6 一致）")
+    describe.add_argument("--entity-scope", type=int, choices=[0, 1], default=1,
+                          help="是否为导出实体打泛类／品类标记 individual/generic_category（默认 1 启用，0 关闭）")
+    describe.add_argument("--attr-audit", type=int, choices=[0, 1], default=0,
+                          help="是否对高风险描述事实执行后置定向归属精审（默认 0 关闭，传 1 启用）")
     describe.add_argument("--rebind", default=None,
                           help="从已有 describe_id 按当前最新更正版本零模型请求重绑并重新导出（无需凭证配置）")
     describe.add_argument("--out", type=Path, default=None, help="将描述事实导出 JSON 写入该路径")
@@ -450,6 +454,16 @@ def main(argv=None) -> int:
                         "persona_alias_hints": len(doc.get("persona_alias_hints") or []),
                     }
                     persistence_flag = 1 if (doc.get("persistence") or {}).get("enabled") else 0
+                    entity_scope_flag = 1 if (stored_cfg.get("entity_scope") or stored_cfg.get("entity_scope_prompt_version")) else 0
+                    attr_audit_flag = 1 if (stored_cfg.get("attr_audit") or stored_cfg.get("attr_audit_prompt_version")) else 0
+                    if entity_scope_flag:
+                        counts["generic_entities"] = sum(
+                            1 for entity in doc["entities"] if entity.get("entity_scope") == "generic_category"
+                        )
+                    if attr_audit_flag:
+                        counts["attr_audit_dropped"] = len(
+                            (doc.get("attribution_audit") or {}).get("dropped") or []
+                        )
                     _emit_json_line({
                         "ok": True,
                         "describe_id": doc["describe_id"],
@@ -463,6 +477,8 @@ def main(argv=None) -> int:
                         "chapter_range": doc["chapter_range"],
                         "counts": counts,
                         "persistence": persistence_flag,
+                        "entity_scope": entity_scope_flag,
+                        "attr_audit": attr_audit_flag,
                         "out": str(args.out.resolve()) if args.out is not None else None,
                     })
                 else:
@@ -493,6 +509,8 @@ def main(argv=None) -> int:
                             decision_concurrency=args.decision_concurrency,
                             decision_mode=resolved_decision_mode,
                             persistence=args.persistence,
+                            entity_scope=args.entity_scope,
+                            attr_audit=args.attr_audit,
                         )
                     _emit_json_line({
                         "ok": True,
@@ -504,6 +522,8 @@ def main(argv=None) -> int:
                         "chapter_range": result["chapter_range"],
                         "counts": result["counts"],
                         "persistence": result["persistence"],
+                        "entity_scope": result["entity_scope"],
+                        "attr_audit": result["attr_audit"],
                         "out": str(args.out.resolve()) if args.out is not None else None,
                     })
             elif args.command == "export":

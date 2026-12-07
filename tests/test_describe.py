@@ -1297,6 +1297,22 @@ class CliContractTests(FixtureCase):
                                        for i in state["items"]]}
                     validate(value)
                     return value, "req_cli"
+                if stage == "describe-entity-scope":
+                    value = {"items": [
+                        {"id": e["id"], "entity_scope": "individual",
+                         "subtype": "unique_entity", "reason": "独有个体"}
+                        for e in state["entities"]
+                    ]}
+                    validate(value)
+                    return value, "req_cli"
+                if stage == "describe-attr-audit":
+                    value = {"items": [
+                        {"id": i["id"], "actual_subject": "目标",
+                         "verdict": "keep", "reason": None}
+                        for i in state["items"]
+                    ]}
+                    validate(value)
+                    return value, "req_cli"
                 value = {"facts": [], "events": []}
                 if "身长八尺" in state.get("text", ""):
                     value["facts"].append({
@@ -1324,7 +1340,8 @@ class CliContractTests(FixtureCase):
         receipt = json.loads(lines[0])
         self.assertEqual(set(receipt), {"ok", "describe_id", "run_id", "views",
                                         "entities_per_request", "verify", "chapter_range",
-                                        "counts", "persistence", "out"})
+                                        "counts", "persistence", "entity_scope",
+                                        "attr_audit", "out"})
         self.assertTrue(receipt["ok"])
         self.assertEqual(receipt["views"], 2)
         self.assertEqual(receipt["verify"], 0)
@@ -1332,16 +1349,20 @@ class CliContractTests(FixtureCase):
         self.assertEqual(set(receipt["counts"]), {"tasks", "facts", "events", "stages",
                                                   "multi_stage_entities", "reviews",
                                                   "scene_appearances",
-                                                  "persona_alias_hints"})
+                                                  "persona_alias_hints",
+                                                  "generic_entities"})
         self.assertEqual(receipt["counts"]["facts"], 1)
         self.assertTrue(Path(receipt["out"]).is_file())
+        post_stages = ("describe-persistence", "describe-entity-scope", "describe-attr-audit")
         self.assertEqual(
-            sum(1 for c in CliFakeModels.calls if c["stage"] != "describe-persistence"),
+            sum(1 for c in CliFakeModels.calls if c["stage"] not in post_stages),
             receipt["counts"]["tasks"])
         self.assertEqual(receipt["persistence"], 1)
+        self.assertEqual(receipt["entity_scope"], 1)
+        self.assertEqual(receipt["attr_audit"], 0)
         self.assertTrue(all(call["state"]["view"] in (1, 2)
                             for call in CliFakeModels.calls
-                            if call["stage"] != "describe-persistence"))
+                            if call["stage"] not in post_stages))
 
     def test_removed_options_are_gone(self):
         buf = io.StringIO()
